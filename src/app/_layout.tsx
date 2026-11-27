@@ -1,18 +1,21 @@
-import { DarkTheme, DefaultTheme, ThemeProvider } from 'expo-router';
-import * as SplashScreen from 'expo-splash-screen';
-import { useColorScheme } from 'react-native';
+import { Stack } from 'expo-router';
 
-import { AnimatedSplashOverlay } from '@/components/animated-icon';
-import AppTabs from '@/components/app-tabs';
+import { AnonColors } from '@/constants/anon-theme';
+import { AuthProvider } from '@/providers/auth-provider';
+import { ProfileProvider } from '@/providers/profile-provider';
 
-SplashScreen.preventAutoHideAsync();
-
-export default function TabLayout() {
-  const colorScheme = useColorScheme();
+export default function RootLayout() {
   return (
-    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-      <AnimatedSplashOverlay />
-      <AppTabs />
-    </ThemeProvider>
+    <AuthProvider>
+      <ProfileProvider>
+        <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: AnonColors.ivory } }}>
+          <Stack.Screen name="index" />
+          <Stack.Screen name="discover" />
+          <Stack.Screen name="matching" />
+          <Stack.Screen name="chat" />
+          <Stack.Screen name="settings" />
+        </Stack>
+      </ProfileProvider>
+    </AuthProvider>
   );
 }
