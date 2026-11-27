@@ -30,9 +30,10 @@ yarn-error.*
 .DS_Store
 *.pem
 
-# local env files
-.env.local
+# Local environment overrides. The shared .env.local is intentionally tracked
+# so private collaborators can run the project with the configured Supabase app.
 .env*.local
+!.env.local
 
 # typescript
 *.tsbuildinfo

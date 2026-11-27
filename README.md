@@ -1,56 +1,105 @@
-# Welcome to your Expo app 👋
+# ANON
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+ANON, iki kişiyi kimlik ve kalıcı profil baskısı olmadan ortak ilgi alanları üzerinden rastgele eşleştiren mobil sohbet uygulaması prototipidir. Amaç, "bir yabancıyla o anın sohbeti" hissini güvenli, sade ve mobil-öncelikli bir deneyimde sunmaktır.
 
-## Get started
+## Teknoloji
 
-1. Install dependencies
+- Expo SDK 58, React Native ve TypeScript
+- Expo Router ile dosya tabanlı yönlendirme
+- Supabase: anonim kimlik doğrulama, PostgreSQL/RLS ve Realtime
+- iOS, Android ve web hedefleri
 
-   ```bash
-   npm install
-   ```
+## Hızlı başlangıç
 
-2. Start the app
+### Gereksinimler
 
-   ```bash
-   npx expo start
-   ```
+- Node.js 20 veya üzeri
+- npm
+- Expo Go (fiziksel cihazda çalıştırmak için) veya Android/iOS emülatörü
+- Anonim oturum açması etkin bir Supabase projesi
 
-In the output, you'll find options to open the app in a
-
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
+### Kurulum ve çalıştırma
 
 ```bash
-npm run reset-project
+git clone <depo-adresi>
+cd anon
+npm install
+npx expo start
 ```
 
-This command will move the starter code to the **example** directory and create a blank **src/app** directory where you can start developing.
+Expo geliştirme sunucusu açıldıktan sonra terminalden Android, iOS veya web seçeneğini kullanın. Fiziksel cihaz için Expo Go ile terminalde gösterilen QR kodu okutulabilir.
 
-### Other setup steps
+Sık kullanılan komutlar:
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+```bash
+npm run lint
+npx tsc --noEmit
+npm run android
+npm run ios
+npm run web
+```
 
-## Learn more
+## Ortam değişkenleri ve Supabase
 
-To learn more about developing your project with Expo, look at the following resources:
+`.env.local` bu depo için **bilinçli olarak sürüm kontrolüne dahil edilmiştir**; ortak geliştiricinin uygulamayı doğrudan açabilmesi amaçlanır. Dosyada yalnızca Expo istemcisinde kullanılabilen Supabase URL'i ve publishable key bulunmalıdır. Service-role key, kişisel erişim anahtarı veya başka bir gizli değer kesinlikle eklenmemelidir.
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+Gerekli değişkenler:
 
-## Join the community
+```dotenv
+EXPO_PUBLIC_SUPABASE_URL=https://<proje-ref>.supabase.co
+EXPO_PUBLIC_SUPABASE_KEY=sb_publishable_<anahtar>
+```
 
-Join our community of developers creating universal apps.
+Depo bir gün public yapılırsa bu anahtarları hemen yenileyin ve `.env.local` dosyasını Git geçmişinden kaldırın. Ayrıca Supabase Dashboard'da **Authentication → Providers → Anonymous** seçeneğinin açık olduğundan emin olun.
 
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+Veritabanı şeması ve uygulama notları için [supabase/README.md](./supabase/README.md) dosyasını okuyun. `supabase/migrations/` altındaki SQL dosyaları uygulamadan otomatik çalışmaz; hedef Supabase projesine ayrıca uygulanmalıdır.
+
+## Uygulama akışı
+
+1. Açılış ekranı Supabase üzerinde anonim bir oturum başlatır.
+2. Her anonim kullanıcı için veritabanı tetikleyicisi bir profil oluşturur; uygulama profil için rastgele görünen ad üretir.
+3. Kullanıcı keşif ekranından ilgi alanlarını seçer ve rastgele eşleşme kuyruğuna katılır.
+4. Sunucu tarafı RPC eşleşmeyi oluşturur; istemci Realtime üzerinden durum değişikliğini dinler.
+5. Eşleşme hazır olduğunda kullanıcı sohbet ekranına geçer; ayrılma ve eşleşme süresi mekanizmaları RPC ile yönetilir.
+
+## Mevcut durum
+
+Tamamlananlar:
+
+- Expo Router ekranları: karşılama, keşfet, eşleşme, sohbet ve ayarlar
+- Supabase anonim giriş ve profil hazırlama akışı
+- İlgi alanı seçimi ve Realtime destekli rastgele eşleşme yaşam döngüsü
+- Eşleşmeye katılma, iptal, aktif eşleşmeyi yenileme ve sohbetten ayrılma için istemci RPC katmanı
+- Supabase şema/RLS migration'ları ve eşleşme migration hotfix'leri
+- Mobil odaklı tasarım sistemi ve temel erişilebilirlik etiketleri
+
+Henüz gerçek ürün kapsamına alınmayan veya demo olanlar:
+
+- Sohbet mesajları ekranda örnek verilerle başlar; kalıcı mesaj gönderme/alma henüz bağlı değil.
+- Fotoğraf ve sesli not düğmeleri yalnızca arayüz demosudur; medya seçme, kayıt, yükleme ve oynatma yoktur.
+- Eşleşme, RLS ve Realtime akışları gerçek Supabase projesinde iki ayrı cihaz/oturumla uçtan uca doğrulanmalıdır.
+- Bildirimler, engelleme/şikâyet kullanıcı arayüzü, moderasyon akışı, profil düzenleme ve hata/analitik kapsamı tamamlanmadı.
+- Otomatik uçtan uca testler ve CI henüz kurulmadı; `scripts/phase4-lifecycle.test.mjs` mevcut eşleşme yaşam döngüsü için yardımcı kontroldür.
+
+## Önerilen devam planı
+
+1. Migration'ları test Supabase projesinde sırasıyla uygulayın; iki anonim kullanıcıyla RLS ve eşleşme senaryolarını doğrulayın.
+2. `messages` tablosu, üyelik kontrolleri ve Realtime ile kalıcı sohbeti bağlayın.
+3. Medya yükleme/kayıt için uygun Expo modüllerini ekleyin ve Supabase Storage politikalarını tasarlayın.
+4. Engelleme, raporlama ve moderasyon ekranlarını ekleyin; abuse/rate-limit kontrollerini sunucu tarafında güçlendirin.
+5. Birim, entegrasyon ve cihaz testleri ile CI kurun; ardından EAS development/production build profillerini ekleyin.
+
+## Proje yapısı
+
+```text
+src/app/              Expo Router ekranları
+src/components/anon/  Paylaşılan tasarım bileşenleri
+src/providers/        Kimlik ve profil bağlamları
+src/lib/              Supabase istemcisi ve eşleşme API'si
+src/constants/        Tasarım token'ları
+supabase/migrations/  Manuel uygulanacak veritabanı migration'ları
+```
+
+## Güvenlik notu
+
+Bu proje anonim bir sosyal deneyim hedeflediği için istemci tarafına güvenilmez: eşleşme, sohbet üyeliği, engelleme ve moderasyon kuralları Supabase RLS/RPC veya başka sunucu tarafı kontrollerle uygulanmalıdır. Her değişikliği önce üretim dışı bir Supabase projesinde deneyin.
