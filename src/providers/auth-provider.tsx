@@ -51,6 +51,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       if (sessionError) throw sessionError;
 
       if (data.session) {
+        await supabase.realtime.setAuth(data.session.access_token);
         setSession(data.session);
         return;
       }
@@ -59,6 +60,7 @@ export function AuthProvider({ children }: PropsWithChildren) {
       if (anonymousError) throw anonymousError;
       if (!anonymousData.session) throw new Error('Anonim oturum oluşturulamadı.');
 
+      await supabase.realtime.setAuth(anonymousData.session.access_token);
       setSession(anonymousData.session);
     } catch (authError) {
       setSession(null);
@@ -73,7 +75,11 @@ export function AuthProvider({ children }: PropsWithChildren) {
       void initializeSession();
     }, 0);
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
-      setSession(nextSession);
+      void supabase.realtime
+        .setAuth(nextSession?.access_token ?? null)
+        .finally(() => {
+          setSession(nextSession);
+        });
     });
 
     return () => {

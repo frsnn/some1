@@ -20,5 +20,9 @@ export const supabase = createClient(
       persistSession: true,
       detectSessionInUrl: false,
     },
+    realtime: {
+      ...(Platform.OS === 'web' ? { worker: true } : {}),
+      heartbeatIntervalMs: 15000,
+    },
   },
 );

@@ -1,20 +1,35 @@
 # ANON Supabase foundation
 
-This directory contains **review-only** SQL migrations for ANON's persistent social and messaging foundation. Nothing in this directory is pushed automatically, and the mobile application does not yet read or write these tables.
+This directory contains the SQL migrations for ANON's persistent social, messaging, and random matchmaking backend.
 
-## Migration
+## Migrations
 
-`migrations/20261125000000_phase_2_social_foundation.sql` is an additive migration. It creates:
+Apply migrations in chronological order:
 
-- `profiles`: one persistent public-facing anonymous identity for every `auth.users` record.
-- `friendships`: directed requests with a canonical-pair uniqueness index, so A→B and B→A cannot coexist.
-- `conversations` and `conversation_members`: the source of truth for membership in random and direct conversations.
-- `messages`: immutable message payloads with owner-only soft deletion; schema support exists for text, image, and voice messages.
-- `match_queue` and `matches`: storage and constraints required by a later transactional matchmaking RPC.
-- `blocks`: a private, directed block record that stops new friend requests and message sends.
-- `reports` and `moderation_events`: separate reporting and server-only moderation audit records.
-
-The migration also creates a profile for every existing `auth.users` row, then adds an `auth.users` trigger for future anonymous users. It does not delete or alter existing data.
+1. `migrations/20261125000000_phase_2_social_foundation.sql` — additive schema foundation:
+   - `profiles`: one persistent public-facing anonymous identity for every `auth.users` record, provisioned via `auth.users` trigger (`handle_new_user`) and backfilled for existing users.
+   - `friendships`: directed requests with a canonical-pair uniqueness index, so A→B and B→A cannot coexist.
+   - `conversations` and `conversation_members`: source of truth for membership in random and direct conversations.
+   - `messages`: immutable message payloads with owner-only soft deletion; schema support exists for text, image, and voice messages.
+   - `match_queue` and `matches`: storage and constraints for random matchmaking.
+   - `blocks`: private, directed block record that stops new friend requests, message sends, and matchmaking pairs.
+   - `reports` and `moderation_events`: separate reporting and server-only moderation audit records.
+2. `migrations/20261126000000_phase_4_random_matchmaking.sql` — transactional matchmaking lifecycle:
+   - `active_match_participants`: single-active-match invariant with 10-minute server-time heartbeat leases.
+   - `matches.ended_by_user_id` and `matches.ended_reason` (`left` | `expired`).
+   - `SECURITY DEFINER` RPCs: `join_random_match`, `get_current_random_match`, `get_random_match_state`, `refresh_random_match_lease`, `cancel_random_match`, `leave_random_match`, plus internal helpers `end_random_match` and `expire_stale_random_matches`.
+   - Adds `public.match_queue` and `public.matches` to `supabase_realtime`.
+3. `migrations/20261126010000_phase_4_1_fix_matchmaking_rpc_ambiguity.sql` — hotfix qualifying `matches` columns (`m.id`, `m.conversation_id`) in `join_random_match` so they do not shadow `RETURNS TABLE` output names.
+4. `migrations/20261126020000_phase_4_2_profiles_authenticated_grants.sql` — grants `SELECT, UPDATE` on `public.profiles` to `authenticated` while keeping RLS enabled.
+5. `migrations/20261128000000_phase_4_3_matchmaking_grants_and_hardening.sql` — grants `SELECT` on `public.match_queue` and `public.matches` to `authenticated` (required for queue reconciliation and Realtime `postgres_changes` under RLS), fixes enum-cast lint warnings in `cancel_random_match` and `leave_random_match`, revokes direct execute privileges on internal trigger functions (`handle_new_user`, etc.), and reloads the PostgREST schema cache.
+6. `migrations/20261128010000_phase_5_realtime_messages.sql` — grants `SELECT` on `public.conversations`, `SELECT, UPDATE` on `public.conversation_members`, and `SELECT, INSERT, UPDATE` on `public.messages` to `authenticated`, adds `public.messages` to `supabase_realtime`, and updates `can_send_message` to block inserts into ended/cancelled random matches.
+7. `migrations/20261128020000_phase_6_friends_nicknames_and_nudges.sql` — grants authenticated privileges on `public.friendships`, creates owner-private `public.friend_aliases` and accepted-friend `public.nudges` with RLS, and adds `friendships` and `nudges` to `supabase_realtime`.
+8. `migrations/20261128030000_phase_7_direct_chat_invites.sql` — adds `public.chat_invites` (in `supabase_realtime`) and the `start_friend_chat_invite` RPC to reuse one persistent `direct` conversation per friend pair so message history is preserved.
+9. `migrations/20261128040000_phase_8_match_drawings.sql` — adds `public.match_drawings` (in `supabase_realtime`) with conversation-member RLS to store synchronized intro drawings and live ready status before chat.
+10. `migrations/20261128050000_phase_9_some1_rebrand_and_nudge_cooldown.sql` — updates `handle_new_user` and existing default profiles to `someXXXXXX` handles, and enforces a 1-hour per-friend cooldown on `public.nudges`.
+11. `migrations/20261128060000_phase_10_settings_safety_and_push.sql` — adds persistent `public.user_settings`, `public.push_tokens` + `pg_net` Expo Push triggers (`nudges`, `chat_invites`, `matches`), and `SECURITY DEFINER` moderation RPCs (`block_user`, `unblock_user`, `list_blocked_users`, `submit_user_report`, `list_recent_contacts`).
+12. `migrations/20261128070000_phase_11_synchronized_draw_intro.sql` — adds `user_one_intro_at`, `user_two_intro_at`, and `intro_started_at` on `public.matches` plus `sync_match_intro` RPC so both matched users reveal the icebreaker prompt, count down 45s, and enter chat simultaneously.
+13. `migrations/20261128080000_phase_12_chat_media_voice_and_message_push.sql` — provisions the private `chat-media` Supabase Storage bucket with conversation-member RLS policies for photos and voice messages, plus `on_message_push_notify` trigger on `public.messages`.
 
 ## Constraints and indexes
 
@@ -22,51 +37,41 @@ The migration also creates a profile for every existing `auth.users` row, then a
 - `friendships` has a unique expression index over `least(requester_id, addressee_id)` and `greatest(...)`; requests cannot be duplicated in either direction.
 - `conversation_members` uses `(conversation_id, user_id)` as its primary key; a user cannot join the same conversation twice.
 - `match_queue.user_id` is its primary key; there is one queue row per user.
-- Partial unique indexes on `matches.user_one_id` and `matches.user_two_id` allow only one active match per user.
+- Partial unique indexes on `matches.user_one_id` and `matches.user_two_id` plus `active_match_participants(user_id)` allow only one active match per user.
 - `matches.conversation_id` is unique, guaranteeing one match record per match conversation.
-- Message, friendship, membership, report, moderation, block, and queue indexes support the policy checks and expected access paths.
 - Triggers prevent identity-field changes, illegal friendship state transitions, changing conversation membership, and editing messages. A message can only be soft-deleted by its sender.
 
-## RLS policy model
+## RLS policy and grant model
 
-RLS is enabled on every user-facing table. There are no `USING (true)` policies.
+RLS is enabled on every user-facing table. There are no `USING (true)` policies. Base table privileges are granted narrowly as each feature is connected to the client:
 
-- `profiles`: The user reads their own profile plus accepted friends and people sharing a conversation, and updates only their own profile. This keeps anonymous profile data inside the social graph.
-- `friendships`: Participants read/delete; the requester creates; the addressee alone accepts or rejects. This enforces the request lifecycle.
-- `conversations`: Members read only. Creation is reserved for a future secure RPC.
-- `conversation_members`: Members read; a user advances only their own read marker. Membership cannot be client-created or reassigned.
-- `messages`: Members read; a member can insert only as the authenticated sender; a sender can only soft-delete. A restrictive policy checks blocks before sends.
-- `match_queue` and `matches`: User/participant reads only. Queue and match writes are reserved for the future transaction RPC.
-- `blocks`: The blocker alone reads, creates, or deletes their block. A blocked party never sees the record.
-- `reports`: The reporter alone reads or creates their report. A reported user cannot read it.
-- `moderation_events`: No ordinary-client policy exists, so RLS denies all ordinary client access.
+- `profiles`: `authenticated` has `SELECT, UPDATE`. Users read their own profile plus accepted friends and people sharing a conversation (excluding blocked pairs), and update only their own profile.
+- `match_queue` and `matches`: `authenticated` has `SELECT` only (own queue row / own matches) to support reconciliation and Realtime subscriptions. All writes are owned by `SECURITY DEFINER` matchmaking RPCs.
+- `active_match_participants`: server-only; no client grants or policies.
+- `conversations`, `conversation_members`, `messages`, `friendships`, `blocks`, `reports`: RLS policies are in place; base table grants and Realtime publications (e.g. `public.messages`) should be added when their respective client flows are wired.
+- `moderation_events`: no ordinary-client policy or grant exists, so RLS denies all ordinary client access.
 
-The migration supplies narrowly scoped `SECURITY DEFINER` predicates for conversation membership, friendship, shared conversations, blocks, and message-send permission. They exist only to avoid recursive RLS evaluation. Each function has `search_path = ''`, uses fully qualified table references, has its default `PUBLIC` execution grant revoked, and is granted only to `authenticated`.
+Narrowly scoped `SECURITY DEFINER` predicates (`is_conversation_member`, `are_accepted_friends`, `have_shared_conversation`, `has_block_between`, `can_send_message`) avoid recursive RLS evaluation. Each function uses `search_path = ''`, fully qualified table references, and restricts execution to `authenticated`.
 
-## Future matchmaking RPC
+## Matchmaking RPC behavior
 
-Do not let a client choose a match. A future `SECURITY DEFINER` RPC should:
+All matchmaking mutations execute transactionally on the server:
 
-1. Validate `auth.uid()` and lock that user's queue row with `FOR UPDATE`.
-2. Select a compatible waiting candidate with `FOR UPDATE SKIP LOCKED`.
-3. Exclude both directions of `blocks`, anyone with an active match, and recently matched pairs.
-4. Create a random `conversations` row, both `conversation_members` rows, and one `matches` row in the same transaction.
-5. Mark or delete both queue rows atomically and return only the new conversation metadata.
-
-The partial unique match indexes remain the final concurrency backstop if two requests race.
+1. Validate `auth.uid()` and input interest bounds (at most 12 items, 1–32 trimmed chars).
+2. Expire stale active matches (10-minute missed heartbeat lease) and stale waiting queue rows (15 minutes).
+3. Recover an existing active match if the caller already has one.
+4. Select a compatible waiting candidate with `FOR UPDATE SKIP LOCKED`, prioritizing shared interests (`&&`), while excluding self-matches, bidirectional blocks, reports in either direction, users with active matches, and pairs matched within the last 24 hours.
+5. Atomically create a `random` conversation, both `conversation_members` rows, one `matches` row, both `active_match_participants` lease rows, and update both `match_queue` rows to `matched`.
 
 ## Future presence design
 
-Use Supabase Realtime Presence for ephemeral online state rather than writing every reconnect to PostgreSQL. Each signed-in client should track a presence payload on a user-scoped or friend-scoped channel; the payload must be derived from the authenticated session and never accepted as an arbitrary user ID.
+Use Supabase Realtime Presence for ephemeral online state rather than writing every reconnect to PostgreSQL. Update `profiles.last_seen` only on controlled transitions such as app backgrounding, sign-out, or a debounced heartbeat.
 
-Update `profiles.last_seen` only on controlled transitions such as app backgrounding, sign-out, or a debounced heartbeat (for example, no more than once every few minutes). Allow the client to update only its own profile through RLS. Multi-device presence should treat a user as online while at least one tracked presence remains and offline only after all presences leave or expire.
+## Verification procedure
 
-## Safe application procedure
+1. Confirm **Auth → Providers → Anonymous** is enabled in the Supabase Dashboard.
+2. Push migrations in order (`npx supabase db push --remote`) and run `npx supabase db lint --remote`.
+3. Run the SQL contract tests: `node --test scripts/phase4-lifecycle.test.mjs`.
+4. Run the live two-anonymous-user matchmaking verification against a non-production project: `node scripts/test-matchmaking-live.mjs`.
 
-1. Review the SQL migration in a pull request and test it against a non-production Supabase project first.
-2. In the Supabase Dashboard, confirm **Auth → Providers → Anonymous** remains enabled.
-3. Apply the migration through the Supabase CLI or Dashboard SQL Editor in a planned maintenance window. Do not use a client publishable key to apply SQL.
-4. Confirm RLS is enabled for every listed table and inspect the generated profile for a test anonymous user.
-5. Before adding app queries, test every policy with two anonymous users: unrelated users, friends, shared-conversation users, and a blocked pair.
-
-No service-role key belongs in the Expo app. Any moderation operation, direct-conversation creation, or matchmaking transaction should be deployed as a reviewed server-side function with the least privilege necessary.
+No service-role key belongs in the Expo app.

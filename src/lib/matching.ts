@@ -9,7 +9,20 @@ export type CurrentMatch = {
   conversationId: string;
   partnerId: string;
 };
-export type MatchState = { matchId: string; status: 'active' | 'ended' | 'cancelled'; endedByUserId: string | null; endedReason: 'left' | 'expired' | null };
+export type MatchState = {
+  matchId: string;
+  status: 'active' | 'ended' | 'cancelled';
+  endedByUserId: string | null;
+  endedReason: 'left' | 'expired' | null;
+  introStartedAt?: string | null;
+};
+
+export type MatchIntroSync = {
+  status: MatchState['status'];
+  bothPresent: boolean;
+  introStartedAt: string | null;
+  elapsedMs: number;
+};
 
 type MatchRpcRow = {
   queue_status: MatchQueueStatus;
@@ -74,6 +87,39 @@ export async function refreshRandomMatchLease(conversationId: string) {
   return data as MatchState['status'];
 }
 
+export async function syncMatchIntro(conversationId: string): Promise<MatchIntroSync> {
+  const reqStart = Date.now();
+  const { data, error } = await supabase.rpc('sync_match_intro', {
+    p_conversation_id: conversationId,
+  });
+  if (error) throw error;
+  const rttHalf = Math.min(400, Math.round((Date.now() - reqStart) / 2));
+
+  const row = Array.isArray(data) ? data[0] : data;
+  if (!row || typeof row !== 'object') throw new Error('MATCH_INTRO_SYNC_INVALID');
+
+  const typed = row as {
+    match_status: MatchState['status'];
+    both_present: boolean;
+    intro_started_at: string | null;
+    server_now: string;
+  };
+
+  const startedMs = typed.intro_started_at ? new Date(typed.intro_started_at).getTime() : Number.NaN;
+  const serverMs = typed.server_now ? new Date(typed.server_now).getTime() : Number.NaN;
+  const elapsedMs =
+    typed.both_present && !Number.isNaN(startedMs) && !Number.isNaN(serverMs)
+      ? Math.max(0, serverMs - startedMs + rttHalf)
+      : 0;
+
+  return {
+    status: typed.match_status,
+    bothPresent: Boolean(typed.both_present && typed.intro_started_at),
+    introStartedAt: typed.intro_started_at ?? null,
+    elapsedMs,
+  };
+}
+
 export function subscribeToMatchQueue(userId: string, onStatusChange: (status: MatchQueueStatus) => void, onConnection?: (status: string) => void) {
   const channel: RealtimeChannel = supabase
     .channel(`match-queue:${userId}`)
@@ -94,8 +140,20 @@ export function subscribeToMatchQueue(userId: string, onStatusChange: (status: M
 
 export function subscribeToMatch(conversationId: string, onChange: (state: MatchState) => void, onConnection?: (status: string) => void) {
   const channel: RealtimeChannel = supabase.channel(`match:${conversationId}`).on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'matches', filter: `conversation_id=eq.${conversationId}` }, (payload) => {
-    const row = payload.new as { id: string; status: MatchState['status']; ended_by_user_id: string | null; ended_reason: MatchState['endedReason'] };
-    onChange({ matchId: row.id, status: row.status, endedByUserId: row.ended_by_user_id, endedReason: row.ended_reason });
+    const row = payload.new as {
+      id: string;
+      status: MatchState['status'];
+      ended_by_user_id: string | null;
+      ended_reason: MatchState['endedReason'];
+      intro_started_at?: string | null;
+    };
+    onChange({
+      matchId: row.id,
+      status: row.status,
+      endedByUserId: row.ended_by_user_id,
+      endedReason: row.ended_reason,
+      introStartedAt: row.intro_started_at ?? null,
+    });
   }).subscribe((status) => onConnection?.(status));
   return () => { void supabase.removeChannel(channel); };
 }

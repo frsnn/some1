@@ -1,16 +1,23 @@
 {
   "expo": {
-    "name": "anon",
+    "name": "some1",
     "slug": "anon",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
-    "scheme": "anon",
+    "scheme": "some1",
     "userInterfaceStyle": "automatic",
     "ios": {
       "icon": "./assets/expo.icon"
     },
     "android": {
+      "package": "com.some1.app",
+      "permissions": [
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.VIBRATE",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.CAMERA"
+      ],
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -26,17 +33,48 @@
     "plugins": [
       "expo-router",
       [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/android-icon-monochrome.png",
+          "color": "#141312"
+        }
+      ],
+      [
         "expo-splash-screen",
         {
-          "backgroundColor": "#208AEF",
+          "backgroundColor": "#F7F4EF",
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 76
+        }
+      ],
+      [
+        "expo-audio",
+        {
+          "microphonePermission": "Sesli mesaj gönderebilmen için mikrofon erişimine izin ver."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Sohbette fotoğraf çekip gönderebilmen için kamera erişimine izin ver.",
+          "photosPermission": "Sohbette galeriden görsel seçebilmen için fotoğraflara erişime izin ver."
         }
       ]
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
-    }
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "ff712274-4390-496c-9a15-b81d872db346"
+      }
+    },
+    "owner": "frsnn"
   }
 }

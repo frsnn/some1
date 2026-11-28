@@ -32,8 +32,6 @@ type ProfileContextValue = {
 
 const ProfileContext = createContext<ProfileContextValue | undefined>(undefined);
 const profileColumns = 'id, nickname, avatar_url, status, last_seen, created_at, updated_at';
-const adjectives = ['Gece', 'Sessiz', 'Uzak', 'Derin', 'Kırık', 'Yalın', 'Gölge', 'Mavi'];
-const nouns = ['Parsı', 'Martısı', 'Yıldızı', 'Rüzgârı', 'Dalgası', 'Kedisi', 'Sokağı', 'Bulutu'];
 
 function toProfile(row: ProfileRow): Profile {
   return {
@@ -48,9 +46,8 @@ function toProfile(row: ProfileRow): Profile {
 }
 
 function generateNickname() {
-  const adjective = adjectives[Math.floor(Math.random() * adjectives.length)];
-  const noun = nouns[Math.floor(Math.random() * nouns.length)];
-  return `${adjective} ${noun}`;
+  const digits = Math.floor(100000 + Math.random() * 900000);
+  return `some${digits}`;
 }
 
 function waitForProfileTrigger() {
