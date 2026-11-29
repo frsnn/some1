@@ -478,7 +478,7 @@ alter table public.admin_login_attempts enable row level security;
 
 -- Seed initial admin passcode ("some1-admin-2026") if not already configured
 insert into public.admin_config (id, passcode_hash)
-select 1, crypt('some1-admin-2026', gen_salt('bf'))
+select 1, extensions.crypt('some1-admin-2026', extensions.gen_salt('bf'))
 where not exists (select 1 from public.admin_config where id = 1);
 
 create or replace function public.verify_admin_session(p_admin_token text)
@@ -556,7 +556,7 @@ begin
   from public.admin_config c
   where c.id = 1;
 
-  if stored_hash is null or p_passcode is null or crypt(p_passcode, stored_hash) <> stored_hash then
+  if stored_hash is null or p_passcode is null or extensions.crypt(p_passcode, stored_hash) <> stored_hash then
     insert into public.admin_login_attempts (user_id) values (uid);
     raise exception 'ADMIN_INVALID_CREDENTIALS';
   end if;
@@ -624,7 +624,7 @@ begin
 
   update public.admin_config
   set
-    passcode_hash = crypt(clean_next, gen_salt('bf')),
+    passcode_hash = extensions.crypt(clean_next, extensions.gen_salt('bf')),
     updated_at = now()
   where id = 1;
 
