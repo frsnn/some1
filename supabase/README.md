@@ -32,6 +32,7 @@ Apply migrations in chronological order:
 13. `migrations/20261128080000_phase_12_chat_media_voice_and_message_push.sql` — provisions the private `chat-media` Supabase Storage bucket with conversation-member RLS policies for photos and voice messages, plus `on_message_push_notify` trigger on `public.messages`.
 14. `migrations/20261129000000_phase_13_admin_telemetry_and_push_fixes.sql` — adds `public.system_error_logs` (`log_client_error`), `public.push_dispatch_logs` linked to `net._http_response`, `register_push_token` device deduplication, `on_friendship_push_notify` trigger, and server-authenticated hidden Admin Console RPCs (`admin_login`, `admin_get_overview`, `admin_update_report`, `admin_resolve_error_log`, `admin_send_test_push`, `admin_change_passcode`).
 15. `migrations/20261129030000_phase_14_admin_chat_inspector.sql` — adds `admin_get_conversation_details` (messages, drawings, reports), `is_active_admin` Storage policy for viewing reported chat media/voice in Admin Console, and `admin_get_waiting_queue_diagnostics`.
+16. `migrations/20261129040000_phase_15_admin_user_bans.sql` — adds `public.user_bans` (in `supabase_realtime`), `is_user_banned`, `get_my_ban_status`, `admin_ban_user`, `admin_unban_user`, and server-side ban enforcement across matchmaking, messaging, friendships, nudges, and direct invites.
 
 ## Constraints and indexes
 

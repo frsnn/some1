@@ -648,6 +648,22 @@ async function run() {
     assert.equal(blockedAfterUnblock.data.length, 0, 'Unblocking must clear user from blocked list');
     console.log('   user_settings, submit_user_report, block_user, list_blocked_users, and unblock_user OK.');
 
+    console.log('9. Testing Phase 15 ban status RPC & unauthorized admin_ban_user protection...');
+    const myBan = await clientA.rpc('get_my_ban_status');
+    assert.ifError(myBan.error);
+    const myBanRow = firstRow(myBan.data);
+    assert.equal(myBanRow.is_banned, false, 'Fresh user must not be banned');
+
+    const unauthBan = await clientA.rpc('admin_ban_user', {
+      p_admin_token: 'invalid-token',
+      p_target_user_id: userB.id,
+      p_duration_hours: 24,
+      p_reason: 'Yetkisiz deneme',
+    });
+    assert.ok(unauthBan.error, 'Non-admin token must not be allowed to ban users');
+    assert.match(unauthBan.error.message, /ADMIN_UNAUTHORIZED/);
+    console.log('   get_my_ban_status and admin_ban_user authorization guard OK.');
+
     console.log('\nALL LIVE 2-USER MATCHMAKING & SAFETY CHECKS PASSED.');
   } finally {
     for (const { client, ch } of channels) {

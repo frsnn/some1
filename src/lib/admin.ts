@@ -12,6 +12,7 @@ export type AdminMetrics = {
   expiredMatches24h: number;
   totalMatches24h: number;
   openReports: number;
+  activeBans?: number;
   unresolvedErrors: number;
   matchmakingErrors: number;
   pushTokensTotal: number;
@@ -33,6 +34,27 @@ export type AdminReportRow = {
   created_at: string;
   reported_total_reports: number;
   reported_total_blocks: number;
+  reported_is_banned?: boolean;
+  reported_ban_expires_at?: string | null;
+};
+
+export type AdminBanRow = {
+  user_id: string;
+  nickname: string;
+  reason: string;
+  banned_at: string;
+  expires_at: string | null;
+  revoked_at: string | null;
+  is_active: boolean;
+};
+
+export type UserBanStatus = {
+  isBanned: boolean;
+  reason: string;
+  bannedAt: string | null;
+  expiresAt: string | null;
+  isPermanent: boolean;
+  remainingSeconds: number | null;
 };
 
 export type AdminErrorRow = {
@@ -94,6 +116,7 @@ export type AdminModerationEventRow = {
 export type AdminOverviewPayload = {
   metrics: AdminMetrics;
   reports: AdminReportRow[];
+  bans?: AdminBanRow[];
   errors: AdminErrorRow[];
   matches: AdminMatchRow[];
   pushLogs: AdminPushLogRow[];
@@ -322,4 +345,66 @@ export async function changeAdminPasscode(token: string, newPasscode: string): P
     p_new_passcode: newPasscode,
   });
   if (error) throw error;
+}
+
+export async function banAdminUser(params: {
+  token: string;
+  targetUserId: string;
+  durationHours: number | null;
+  reason: string;
+  reportId?: string | null;
+}): Promise<void> {
+  const { error } = await supabase.rpc('admin_ban_user', {
+    p_admin_token: params.token,
+    p_target_user_id: params.targetUserId,
+    p_duration_hours: params.durationHours,
+    p_reason: params.reason.trim(),
+    p_report_id: params.reportId ?? null,
+  });
+  if (error) throw error;
+}
+
+export async function unbanAdminUser(token: string, targetUserId: string): Promise<void> {
+  const { error } = await supabase.rpc('admin_unban_user', {
+    p_admin_token: token,
+    p_target_user_id: targetUserId,
+  });
+  if (error) throw error;
+}
+
+export async function fetchMyBanStatus(): Promise<UserBanStatus> {
+  const { data, error } = await supabase.rpc('get_my_ban_status');
+  if (error) throw error;
+
+  const row = (Array.isArray(data) ? data[0] : data) as
+    | {
+        is_banned?: boolean;
+        reason?: string | null;
+        banned_at?: string | null;
+        expires_at?: string | null;
+        is_permanent?: boolean;
+        remaining_seconds?: number | null;
+      }
+    | undefined;
+
+  if (!row || !row.is_banned) {
+    return {
+      isBanned: false,
+      reason: '',
+      bannedAt: null,
+      expiresAt: null,
+      isPermanent: false,
+      remainingSeconds: 0,
+    };
+  }
+
+  return {
+    isBanned: true,
+    reason: row.reason ?? 'Topluluk kuralları ihlali',
+    bannedAt: row.banned_at ?? null,
+    expiresAt: row.expires_at ?? null,
+    isPermanent: Boolean(row.is_permanent),
+    remainingSeconds:
+      typeof row.remaining_seconds === 'number' ? Math.max(0, row.remaining_seconds) : null,
+  };
 }

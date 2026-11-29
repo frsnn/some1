@@ -13,6 +13,7 @@ const phase11Sql = readFileSync(new URL('../supabase/migrations/20261128070000_p
 const phase12Sql = readFileSync(new URL('../supabase/migrations/20261128080000_phase_12_chat_media_voice_and_message_push.sql', import.meta.url), 'utf8');
 const phase13Sql = readFileSync(new URL('../supabase/migrations/20261129000000_phase_13_admin_telemetry_and_push_fixes.sql', import.meta.url), 'utf8');
 const phase14Sql = readFileSync(new URL('../supabase/migrations/20261129030000_phase_14_admin_chat_inspector.sql', import.meta.url), 'utf8');
+const phase15Sql = readFileSync(new URL('../supabase/migrations/20261129040000_phase_15_admin_user_bans.sql', import.meta.url), 'utf8');
 const drawingsTs = readFileSync(new URL('../src/lib/drawings.ts', import.meta.url), 'utf8');
 
 test('matchmaking contract protects lifecycle and pairing invariants', () => {
@@ -114,4 +115,13 @@ test('phase 14 adds admin conversation inspector, admin media storage policy, an
   assert.match(phase14Sql, /create policy chat_media_select_admin on storage\.objects/);
   assert.match(phase14Sql, /create or replace function public\.admin_get_conversation_details/);
   assert.match(phase14Sql, /create or replace function public\.admin_get_waiting_queue_diagnostics/);
+});
+
+test('phase 15 adds timed and permanent user_bans, admin ban RPCs, and server-side ban enforcement', () => {
+  assert.match(phase15Sql, /create table if not exists public\.user_bans/);
+  assert.match(phase15Sql, /create or replace function public\.is_user_banned/);
+  assert.match(phase15Sql, /create or replace function public\.get_my_ban_status/);
+  assert.match(phase15Sql, /create or replace function public\.admin_ban_user/);
+  assert.match(phase15Sql, /create or replace function public\.admin_unban_user/);
+  assert.match(phase15Sql, /if public\.is_user_banned\(uid\) then/);
 });

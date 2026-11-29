@@ -21,6 +21,7 @@ import { DrawingPreview } from '@/components/anon/drawing-preview';
 import { VoiceMessageBubble } from '@/components/anon/voice-message-bubble';
 import { AnonColors, AnonFont, AnonRadius, AnonSpacing } from '@/constants/anon-theme';
 import {
+  banAdminUser,
   changeAdminPasscode,
   clearCachedAdminToken,
   fetchAdminConversationDetails,
@@ -32,7 +33,9 @@ import {
   logoutAdmin,
   resolveAdminErrorLog,
   sendAdminTestPush,
+  unbanAdminUser,
   updateAdminReportStatus,
+  type AdminBanRow,
   type AdminConversationDetails,
   type AdminErrorRow,
   type AdminOverviewPayload,
@@ -44,8 +47,18 @@ import { extractStoragePath } from '@/lib/messages';
 import { extractErrorMessage, getRecentLocalErrors } from '@/lib/telemetry';
 import { useAuth } from '@/providers/auth-provider';
 
-type AdminTab = 'overview' | 'reports' | 'errors' | 'push';
+type AdminTab = 'overview' | 'reports' | 'bans' | 'errors' | 'push';
 type ErrorCategoryFilter = 'all' | AdminErrorRow['category'];
+
+const BAN_DURATION_OPTIONS: { label: string; hours: number | null }[] = [
+  { label: '1 Saat', hours: 1 },
+  { label: '6 Saat', hours: 6 },
+  { label: '24 Saat', hours: 24 },
+  { label: '3 Gün', hours: 72 },
+  { label: '7 Gün', hours: 168 },
+  { label: '30 Gün', hours: 720 },
+  { label: 'Süresiz (Kalıcı)', hours: null },
+];
 
 const ALL_REPORT_STATUSES: AdminReportRow['status'][] = [
   'open',
@@ -120,6 +133,18 @@ export default function AdminScreen() {
   const [isLoadingInspect, setIsLoadingInspect] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [expandedPhotoUrl, setExpandedPhotoUrl] = useState<string | null>(null);
+
+  // Ban User Modal state
+  const [banModalTarget, setBanModalTarget] = useState<{
+    userId: string;
+    nickname: string;
+    defaultReason: string;
+    reportId?: string | null;
+  } | null>(null);
+  const [selectedBanHours, setSelectedBanHours] = useState<number | null>(24);
+  const [banReasonDraft, setBanReasonDraft] = useState('');
+  const [isApplyingBan, setIsApplyingBan] = useState(false);
+  const [banModalError, setBanModalError] = useState<string | null>(null);
 
   const [pushTestFeedback, setPushTestFeedback] = useState<string | null>(null);
   const [isSendingTestPush, setIsSendingTestPush] = useState(false);
@@ -329,6 +354,69 @@ export default function AdminScreen() {
     }
   };
 
+  const openBanModal = (params: {
+    userId: string;
+    nickname: string;
+    defaultReason?: string;
+    reportId?: string | null;
+  }) => {
+    const initialReason = params.defaultReason?.trim() || 'Topluluk kuralları ihlali';
+    setBanModalTarget({
+      userId: params.userId,
+      nickname: params.nickname,
+      defaultReason: initialReason,
+      reportId: params.reportId ?? null,
+    });
+    setSelectedBanHours(24);
+    setBanReasonDraft(initialReason);
+    setBanModalError(null);
+  };
+
+  const handleApplyBan = async () => {
+    if (!adminToken || !banModalTarget || isApplyingBan) return;
+    setIsApplyingBan(true);
+    setBanModalError(null);
+    try {
+      await banAdminUser({
+        token: adminToken,
+        targetUserId: banModalTarget.userId,
+        durationHours: selectedBanHours,
+        reason: banReasonDraft.trim() || banModalTarget.defaultReason,
+        reportId: banModalTarget.reportId ?? null,
+      });
+      const targetName = banModalTarget.nickname;
+      const durationLabel =
+        BAN_DURATION_OPTIONS.find((opt) => opt.hours === selectedBanHours)?.label ?? 'Kalıcı';
+      setBanModalTarget(null);
+      flashToast(`✦ ${targetName} kullanıcısı banlandı (${durationLabel}).`);
+      void loadDashboard(adminToken);
+    } catch (error) {
+      const msg = extractErrorMessage(error);
+      if (msg.includes('CANNOT_BAN_SELF')) {
+        setBanModalError('Kendi aktif admin oturumunu banlayamazsın.');
+      } else {
+        setBanModalError(msg || 'Ban işlemi uygulanamadı.');
+      }
+    } finally {
+      setIsApplyingBan(false);
+    }
+  };
+
+  const handleUnbanUser = async (targetUserId: string, nickname: string) => {
+    if (!adminToken || busyItemId) return;
+    setBusyItemId(`unban:${targetUserId}`);
+    setDataError(null);
+    try {
+      await unbanAdminUser(adminToken, targetUserId);
+      flashToast(`✦ ${nickname} kullanıcısının banı kaldırıldı.`);
+      void loadDashboard(adminToken);
+    } catch (error) {
+      setDataError(extractErrorMessage(error));
+    } finally {
+      setBusyItemId(null);
+    }
+  };
+
   const filteredReports = useMemo(() => {
     const list = overview?.reports ?? [];
     if (reportFilter === 'all') return list;
@@ -495,6 +583,10 @@ export default function AdminScreen() {
                 label: m?.openReports ? `Bildirimler (${m.openReports})` : 'Bildirimler',
               },
               {
+                id: 'bans',
+                label: m?.activeBans ? `Banlılar (${m.activeBans})` : 'Banlılar',
+              },
+              {
                 id: 'errors',
                 label: m?.unresolvedErrors
                   ? `Hatalar (${m.unresolvedErrors})`
@@ -555,6 +647,14 @@ export default function AdminScreen() {
                   >
                     <Text style={styles.kpiValue}>{m?.openReports ?? 0}</Text>
                     <Text style={styles.kpiLabel}>Açık Rapor →</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setActiveTab('bans')}
+                    style={({ pressed }) => [styles.kpiCard, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.kpiValue}>{m?.activeBans ?? 0}</Text>
+                    <Text style={styles.kpiLabel}>Aktif Ban →</Text>
                   </Pressable>
                   <Pressable
                     accessibilityRole="button"
@@ -698,6 +798,11 @@ export default function AdminScreen() {
                         Bildiren: {rep.reporter_nickname} → Bildirilen: {rep.reported_nickname}{' '}
                         (Toplam {rep.reported_total_reports} rapor, {rep.reported_total_blocks}{' '}
                         engel)
+                        {rep.reported_is_banned
+                          ? rep.reported_ban_expires_at
+                            ? ` · [BANLI: ${formatDateTime(rep.reported_ban_expires_at)}'e kadar]`
+                            : ' · [KALICI BANLI]'
+                          : ''}
                       </Text>
 
                       {Boolean(rep.description) && (
@@ -720,6 +825,36 @@ export default function AdminScreen() {
                             style={({ pressed }) => [styles.inspectBtn, pressed && styles.pressed]}
                           >
                             <Text style={styles.inspectBtnText}>Sohbeti İncele</Text>
+                          </Pressable>
+                        )}
+
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            openBanModal({
+                              userId: rep.reported_user_id,
+                              nickname: rep.reported_nickname,
+                              defaultReason: rep.reason,
+                              reportId: rep.id,
+                            })
+                          }
+                          style={({ pressed }) => [styles.banBtn, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.banBtnText}>
+                            {rep.reported_is_banned ? 'Banı Güncelle' : 'Kullanıcıyı Banla'}
+                          </Text>
+                        </Pressable>
+
+                        {rep.reported_is_banned && (
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={busyItemId === `unban:${rep.reported_user_id}`}
+                            onPress={() =>
+                              void handleUnbanUser(rep.reported_user_id, rep.reported_nickname)
+                            }
+                            style={({ pressed }) => [styles.smallActionBtn, pressed && styles.pressed]}
+                          >
+                            <Text style={styles.smallActionText}>Banı Kaldır</Text>
                           </Pressable>
                         )}
 
@@ -752,6 +887,85 @@ export default function AdminScreen() {
                             </Pressable>
                           );
                         })}
+                      </View>
+                    </View>
+                  ))
+                )}
+              </View>
+            )}
+
+            {activeTab === 'bans' && (
+              <View style={styles.sectionStack}>
+                <Text style={styles.sectionLabel}>
+                  AKTİF VE GEÇMİŞ KULLANICI BANLARI ({(overview?.bans ?? []).length})
+                </Text>
+                {(overview?.bans ?? []).length === 0 ? (
+                  <View style={styles.emptyCard}>
+                    <Text style={styles.emptyTitle}>Henüz banlanan kullanıcı yok.</Text>
+                    <Text style={styles.emptyText}>
+                      Bildirimler veya Sohbet İnceleme ekranından süreli veya kalıcı ban uyguladığında burada listelenir.
+                    </Text>
+                  </View>
+                ) : (
+                  (overview?.bans ?? ([] as AdminBanRow[])).map((b) => (
+                    <View key={b.user_id} style={styles.itemCard}>
+                      <View style={styles.itemHeaderRow}>
+                        <View style={styles.badgeRow}>
+                          <View style={[styles.statusPill, b.is_active && styles.statusPillUrgent]}>
+                            <Text
+                              style={[
+                                styles.statusPillText,
+                                b.is_active && styles.statusPillTextUrgent,
+                              ]}
+                            >
+                              {b.is_active
+                                ? b.expires_at
+                                  ? 'SÜRELİ BAN'
+                                  : 'KALICI BAN'
+                                : 'SONA ERDİ / KALDIRILDI'}
+                            </Text>
+                          </View>
+                          <Text style={styles.itemStrong}>{b.nickname}</Text>
+                        </View>
+                        <Text style={styles.itemTime}>{formatDateTime(b.banned_at)}</Text>
+                      </View>
+
+                      <Text style={styles.itemSub}>Sebep: {b.reason}</Text>
+                      <Text style={styles.itemSub}>
+                        {b.expires_at
+                          ? `Bitiş: ${formatDateTime(b.expires_at)}`
+                          : 'Bitiş: Süresiz (Kalıcı)'}
+                        {b.revoked_at ? ` · Kaldırıldı: ${formatDateTime(b.revoked_at)}` : ''}
+                      </Text>
+
+                      <View style={styles.actionBtnRow}>
+                        {b.is_active && (
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={busyItemId === `unban:${b.user_id}`}
+                            onPress={() => void handleUnbanUser(b.user_id, b.nickname)}
+                            style={({ pressed }) => [styles.inspectBtn, pressed && styles.pressed]}
+                          >
+                            <Text style={styles.inspectBtnText}>
+                              {busyItemId === `unban:${b.user_id}` ? '…' : 'Banı Kaldır'}
+                            </Text>
+                          </Pressable>
+                        )}
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            openBanModal({
+                              userId: b.user_id,
+                              nickname: b.nickname,
+                              defaultReason: b.reason,
+                            })
+                          }
+                          style={({ pressed }) => [styles.smallActionBtn, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.smallActionText}>
+                            {b.is_active ? 'Süreyi / Sebebi Değiştir' : 'Yeniden Banla'}
+                          </Text>
+                        </Pressable>
                       </View>
                     </View>
                   ))
@@ -1103,6 +1317,22 @@ export default function AdminScreen() {
 
               {inspectTarget.report && (
                 <View style={styles.inspectReportBar}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() =>
+                      openBanModal({
+                        userId: inspectTarget.report!.reported_user_id,
+                        nickname: inspectTarget.report!.reported_nickname,
+                        defaultReason: inspectTarget.report!.reason,
+                        reportId: inspectTarget.report!.id,
+                      })
+                    }
+                    style={({ pressed }) => [styles.banBtn, pressed && styles.pressed]}
+                  >
+                    <Text style={styles.banBtnText}>
+                      {inspectTarget.report.reported_nickname} Kişisini Banla
+                    </Text>
+                  </Pressable>
                   {ALL_REPORT_STATUSES.map((st) => {
                     const currentRep = inspectTarget.report!;
                     const active = currentRep.status === st;
@@ -1244,6 +1474,111 @@ export default function AdminScreen() {
             </View>
           )}
         </View>
+      </Modal>
+
+      {/* Ban User Modal (Timed & Permanent Ban) */}
+      <Modal
+        visible={Boolean(banModalTarget)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setBanModalTarget(null)}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === 'web' ? undefined : 'padding'}
+        >
+          <Pressable
+            accessibilityLabel="Kapat"
+            onPress={() => setBanModalTarget(null)}
+            style={styles.modalDismissLayer}
+          />
+          {banModalTarget && (
+            <View style={styles.banModalCard}>
+              <View style={styles.inspectHeader}>
+                <View style={styles.inspectHeaderCopy}>
+                  <Text style={styles.eyebrow}>YAPTIRIM UYGULA</Text>
+                  <Text style={styles.inspectTitle}>{banModalTarget.nickname} kişisini banla</Text>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Kapat"
+                  onPress={() => setBanModalTarget(null)}
+                  style={({ pressed }) => [styles.modalCloseBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.modalCloseText}>✕</Text>
+                </Pressable>
+              </View>
+
+              <Text style={styles.itemSub}>
+                Banlanan kullanıcının aktif eşleşmesi sonlandırılır ve uygulamaya girdiğinde ban sebebini/süresini gösteren kilit ekranıyla karşılaşır.
+              </Text>
+
+              <Text style={styles.sectionLabel}>BAN SÜRESİ SEÇ</Text>
+              <View style={styles.filterRow}>
+                {BAN_DURATION_OPTIONS.map((opt) => {
+                  const active = selectedBanHours === opt.hours;
+                  return (
+                    <Pressable
+                      key={opt.label}
+                      accessibilityRole="button"
+                      onPress={() => setSelectedBanHours(opt.hours)}
+                      style={({ pressed }) => [
+                        styles.filterChip,
+                        active && styles.filterChipActive,
+                        pressed && styles.pressed,
+                      ]}
+                    >
+                      <Text
+                        style={[styles.filterChipText, active && styles.filterChipTextActive]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={styles.sectionLabel}>KULLANICIYA GÖSTERİLECEK SEBEP</Text>
+              <TextInput
+                value={banReasonDraft}
+                onChangeText={setBanReasonDraft}
+                placeholder="Örn: Uygunsuz çizim veya topluluk kuralları ihlali"
+                placeholderTextColor={AnonColors.taupe}
+                multiline
+                maxLength={300}
+                style={styles.banReasonInput}
+              />
+
+              {banModalError && <Text style={styles.errorBodyText}>{banModalError}</Text>}
+
+              <View style={styles.banModalActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={isApplyingBan}
+                  onPress={() => setBanModalTarget(null)}
+                  style={({ pressed }) => [styles.outlinePill, styles.flexBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.outlinePillText}>Vazgeç</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={isApplyingBan}
+                  onPress={() => void handleApplyBan()}
+                  style={({ pressed }) => [
+                    styles.primaryBtn,
+                    styles.flexBtn,
+                    isApplyingBan && styles.disabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.primaryBtnText}>
+                    {isApplyingBan ? 'Uygulanıyor…' : 'Banı Uygula'}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+        </KeyboardAvoidingView>
       </Modal>
 
       {/* Full-screen Photo Preview inside Admin Inspector */}
@@ -1612,6 +1947,52 @@ const styles = StyleSheet.create({
     fontFamily: AnonFont.sans,
     fontSize: 11,
     fontWeight: '800',
+  },
+  banBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: AnonRadius.pill,
+    backgroundColor: '#7A2724',
+  },
+  banBtnText: {
+    color: AnonColors.white,
+    fontFamily: AnonFont.sans,
+    fontSize: 11,
+    fontWeight: '800',
+  },
+  banModalCard: {
+    width: '100%',
+    maxWidth: 440,
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.lg,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 2,
+  },
+  banReasonInput: {
+    minHeight: 74,
+    borderRadius: AnonRadius.sm,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 13,
+    lineHeight: 18,
+    textAlignVertical: 'top',
+  },
+  banModalActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 6,
+  },
+  flexBtn: {
+    flex: 1,
+    minHeight: 44,
   },
   smallActionBtn: {
     paddingHorizontal: 11,
