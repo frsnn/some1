@@ -1,7 +1,9 @@
+import { Image } from 'expo-image';
 import { router } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -14,11 +16,16 @@ import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { AppMark } from '@/components/anon/app-mark';
+import { ChatImageBubble } from '@/components/anon/chat-image-bubble';
+import { DrawingPreview } from '@/components/anon/drawing-preview';
+import { VoiceMessageBubble } from '@/components/anon/voice-message-bubble';
 import { AnonColors, AnonFont, AnonRadius, AnonSpacing } from '@/constants/anon-theme';
 import {
   changeAdminPasscode,
   clearCachedAdminToken,
+  fetchAdminConversationDetails,
   fetchAdminOverview,
+  fetchAdminWaitingQueueDiagnostics,
   getCachedAdminToken,
   isAdminMigrationMissingError,
   loginAdmin,
@@ -26,15 +33,26 @@ import {
   resolveAdminErrorLog,
   sendAdminTestPush,
   updateAdminReportStatus,
+  type AdminConversationDetails,
   type AdminErrorRow,
   type AdminOverviewPayload,
   type AdminReportRow,
+  type AdminWaitingQueueItem,
 } from '@/lib/admin';
+import { extractDrawingId } from '@/lib/drawings';
+import { extractStoragePath } from '@/lib/messages';
 import { extractErrorMessage, getRecentLocalErrors } from '@/lib/telemetry';
 import { useAuth } from '@/providers/auth-provider';
 
 type AdminTab = 'overview' | 'reports' | 'errors' | 'push';
 type ErrorCategoryFilter = 'all' | AdminErrorRow['category'];
+
+const ALL_REPORT_STATUSES: AdminReportRow['status'][] = [
+  'open',
+  'reviewing',
+  'resolved',
+  'dismissed',
+];
 
 function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return '—';
@@ -45,6 +63,13 @@ function formatDateTime(iso: string | null | undefined): string {
   const hours = String(d.getHours()).padStart(2, '0');
   const mins = String(d.getMinutes()).padStart(2, '0');
   return `${day}.${month} ${hours}:${mins}`;
+}
+
+function formatMessageClock(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 function formatReportStatusLabel(status: AdminReportRow['status']): string {
@@ -75,13 +100,26 @@ export default function AdminScreen() {
 
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [overview, setOverview] = useState<AdminOverviewPayload | null>(null);
+  const [waitingQueueList, setWaitingQueueList] = useState<AdminWaitingQueueItem[]>([]);
   const [isLoadingData, setIsLoadingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState<string | null>(null);
 
   const [reportFilter, setReportFilter] = useState<'open_only' | 'all'>('open_only');
   const [errorFilter, setErrorFilter] = useState<ErrorCategoryFilter>('all');
   const [showResolvedErrors, setShowResolvedErrors] = useState(false);
   const [busyItemId, setBusyItemId] = useState<string | null>(null);
+
+  // Conversation Inspector Modal state
+  const [inspectTarget, setInspectTarget] = useState<{
+    conversationId: string;
+    report?: AdminReportRow;
+    title: string;
+  } | null>(null);
+  const [inspectDetails, setInspectDetails] = useState<AdminConversationDetails | null>(null);
+  const [isLoadingInspect, setIsLoadingInspect] = useState(false);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [expandedPhotoUrl, setExpandedPhotoUrl] = useState<string | null>(null);
 
   const [pushTestFeedback, setPushTestFeedback] = useState<string | null>(null);
   const [isSendingTestPush, setIsSendingTestPush] = useState(false);
@@ -92,6 +130,13 @@ export default function AdminScreen() {
 
   const localSessionErrors = getRecentLocalErrors();
 
+  const flashToast = useCallback((text: string) => {
+    setActionToast(text);
+    setTimeout(() => {
+      setActionToast((prev) => (prev === text ? null : prev));
+    }, 3200);
+  }, []);
+
   const loadDashboard = useCallback(
     async (tokenToUse?: string | null) => {
       const tok = tokenToUse ?? adminToken;
@@ -99,8 +144,12 @@ export default function AdminScreen() {
       setIsLoadingData(true);
       setDataError(null);
       try {
-        const data = await fetchAdminOverview(tok);
+        const [data, queueDiag] = await Promise.all([
+          fetchAdminOverview(tok),
+          fetchAdminWaitingQueueDiagnostics(tok).catch(() => []),
+        ]);
         setOverview(data);
+        setWaitingQueueList(queueDiag);
       } catch (error) {
         const msg = extractErrorMessage(error);
         if (msg.includes('ADMIN_UNAUTHORIZED')) {
@@ -140,9 +189,7 @@ export default function AdminScreen() {
       const msg = extractErrorMessage(error);
       if (isAdminMigrationMissingError(error)) {
         setMigrationMissing(true);
-        setAuthError(
-          'Phase 13 SQL migration henüz Supabase veritabanında çalıştırılmadı.',
-        );
+        setAuthError('Phase 13 SQL migration henüz Supabase veritabanında çalıştırılmadı.');
       } else if (msg.includes('ADMIN_RATE_LIMITED')) {
         setAuthError('Çok fazla hatalı deneme yapıldı. 10 dakika sonra tekrar dene.');
       } else if (msg.includes('ADMIN_INVALID_CREDENTIALS')) {
@@ -169,6 +216,7 @@ export default function AdminScreen() {
   ) => {
     if (!adminToken || busyItemId) return;
     setBusyItemId(reportId);
+    setDataError(null);
     try {
       await updateAdminReportStatus(adminToken, reportId, status);
       setOverview((prev) =>
@@ -179,6 +227,12 @@ export default function AdminScreen() {
             }
           : prev,
       );
+      setInspectTarget((prev) =>
+        prev && prev.report?.id === reportId
+          ? { ...prev, report: { ...prev.report, status } }
+          : prev,
+      );
+      flashToast(`✦ Rapor durumu güncellendi: ${formatReportStatusLabel(status)}`);
       void loadDashboard(adminToken);
     } catch (error) {
       setDataError(extractErrorMessage(error));
@@ -187,12 +241,41 @@ export default function AdminScreen() {
     }
   };
 
+  const handleInspectConversation = async (params: {
+    conversationId: string;
+    report?: AdminReportRow;
+    title: string;
+  }) => {
+    if (!adminToken) return;
+    setInspectTarget(params);
+    setInspectDetails(null);
+    setInspectError(null);
+    setIsLoadingInspect(true);
+    try {
+      const details = await fetchAdminConversationDetails(adminToken, params.conversationId);
+      setInspectDetails(details);
+    } catch (error) {
+      const msg = extractErrorMessage(error);
+      if (msg.toLowerCase().includes('could not find the function') || msg.toLowerCase().includes('schema cache')) {
+        setInspectError(
+          'Sohbet inceleme özelliği için Supabase SQL Editor üzerinden supabase/migrations/20261129030000_phase_14_admin_chat_inspector.sql dosyasını çalıştırın.',
+        );
+      } else {
+        setInspectError(msg || 'Sohbet geçmişi yüklenemedi.');
+      }
+    } finally {
+      setIsLoadingInspect(false);
+    }
+  };
+
   const handleToggleErrorResolved = async (log: AdminErrorRow) => {
     if (!adminToken || busyItemId) return;
     const nextResolved = !log.resolved_at;
     setBusyItemId(log.id);
+    setDataError(null);
     try {
       await resolveAdminErrorLog(adminToken, log.id, nextResolved);
+      flashToast(nextResolved ? '✦ Hata çözüldü olarak işaretlendi.' : 'Hata yeniden açıldı.');
       void loadDashboard(adminToken);
     } catch (error) {
       setDataError(extractErrorMessage(error));
@@ -261,6 +344,14 @@ export default function AdminScreen() {
     });
   }, [errorFilter, overview?.errors, showResolvedErrors]);
 
+  const drawingsMap = useMemo(() => {
+    const map: Record<string, AdminConversationDetails['drawings'][number]> = {};
+    for (const d of inspectDetails?.drawings ?? []) {
+      map[d.id] = d;
+    }
+    return map;
+  }, [inspectDetails?.drawings]);
+
   // --- AUTH GATE ---
   if (!adminToken) {
     return (
@@ -294,6 +385,7 @@ export default function AdminScreen() {
               </Text>
 
               <TextInput
+                nativeID="admin-login-passcode"
                 value={passcode}
                 onChangeText={setPasscode}
                 placeholder="Admin geçiş anahtarı"
@@ -301,6 +393,7 @@ export default function AdminScreen() {
                 secureTextEntry
                 autoCapitalize="none"
                 autoCorrect={false}
+                autoComplete="current-password"
                 onSubmitEditing={() => void handleLogin()}
                 style={styles.passcodeInput}
               />
@@ -335,7 +428,9 @@ export default function AdminScreen() {
 
               {localSessionErrors.length > 0 && (
                 <View style={styles.localBufferSection}>
-                  <Text style={styles.sectionLabel}>BU CİHAZDA YAKALANAN SON TANILAMA KAYITLARI</Text>
+                  <Text style={styles.sectionLabel}>
+                    BU CİHAZDA YAKALANAN SON TANILAMA KAYITLARI
+                  </Text>
                   {localSessionErrors.slice(0, 5).map((item) => (
                     <View key={item.id} style={styles.miniLogRow}>
                       <Text style={styles.miniLogMeta}>
@@ -372,9 +467,13 @@ export default function AdminScreen() {
               accessibilityRole="button"
               disabled={isLoadingData}
               onPress={() => void loadDashboard(adminToken)}
-              style={({ pressed }) => [styles.outlinePill, pressed && styles.pressed]}
+              style={({ pressed }) => [
+                styles.outlinePill,
+                isLoadingData && styles.disabled,
+                pressed && styles.pressed,
+              ]}
             >
-              <Text style={styles.outlinePillText}>{isLoadingData ? '...' : 'Yenile'}</Text>
+              <Text style={styles.outlinePillText}>{isLoadingData ? 'Yükleniyor…' : 'Yenile'}</Text>
             </Pressable>
             <Pressable
               accessibilityRole="button"
@@ -397,7 +496,9 @@ export default function AdminScreen() {
               },
               {
                 id: 'errors',
-                label: m?.unresolvedErrors ? `Hatalar (${m.unresolvedErrors})` : 'Hatalar & Eşleşme',
+                label: m?.unresolvedErrors
+                  ? `Hatalar (${m.unresolvedErrors})`
+                  : 'Hatalar & Eşleşme',
               },
               { id: 'push', label: 'Push & Ayar' },
             ] as { id: AdminTab; label: string }[]
@@ -408,7 +509,11 @@ export default function AdminScreen() {
                 key={tab.id}
                 accessibilityRole="button"
                 onPress={() => setActiveTab(tab.id)}
-                style={[styles.tabBtn, active && styles.tabBtnActive]}
+                style={({ pressed }) => [
+                  styles.tabBtn,
+                  active && styles.tabBtnActive,
+                  pressed && styles.pressed,
+                ]}
               >
                 <Text style={[styles.tabBtnText, active && styles.tabBtnTextActive]}>
                   {tab.label}
@@ -417,6 +522,12 @@ export default function AdminScreen() {
             );
           })}
         </View>
+
+        {actionToast && (
+          <View style={styles.toastBox}>
+            <Text style={styles.toastText}>{actionToast}</Text>
+          </View>
+        )}
 
         {dataError && (
           <View style={styles.alertBox}>
@@ -437,22 +548,34 @@ export default function AdminScreen() {
               <View style={styles.sectionStack}>
                 <Text style={styles.sectionLabel}>CANLI SİSTEM METRİKLERİ</Text>
                 <View style={styles.kpiGrid}>
-                  <View style={styles.kpiCard}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setActiveTab('reports')}
+                    style={({ pressed }) => [styles.kpiCard, pressed && styles.pressed]}
+                  >
                     <Text style={styles.kpiValue}>{m?.openReports ?? 0}</Text>
-                    <Text style={styles.kpiLabel}>Açık Rapor</Text>
-                  </View>
-                  <View style={styles.kpiCard}>
+                    <Text style={styles.kpiLabel}>Açık Rapor →</Text>
+                  </Pressable>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setActiveTab('errors')}
+                    style={({ pressed }) => [styles.kpiCard, pressed && styles.pressed]}
+                  >
                     <Text style={styles.kpiValue}>{m?.unresolvedErrors ?? 0}</Text>
-                    <Text style={styles.kpiLabel}>Açık Hata</Text>
-                  </View>
+                    <Text style={styles.kpiLabel}>Açık Hata →</Text>
+                  </Pressable>
                   <View style={styles.kpiCard}>
                     <Text style={styles.kpiValue}>{m?.activeMatches ?? 0}</Text>
                     <Text style={styles.kpiLabel}>Aktif Eşleşme</Text>
                   </View>
-                  <View style={styles.kpiCard}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setActiveTab('errors')}
+                    style={({ pressed }) => [styles.kpiCard, pressed && styles.pressed]}
+                  >
                     <Text style={styles.kpiValue}>{m?.waitingQueue ?? 0}</Text>
-                    <Text style={styles.kpiLabel}>Kuyrukta Bekleyen</Text>
-                  </View>
+                    <Text style={styles.kpiLabel}>Kuyrukta Bekleyen →</Text>
+                  </Pressable>
                   <View style={styles.kpiCard}>
                     <Text style={styles.kpiValue}>{m?.expiredMatches24h ?? 0}</Text>
                     <Text style={styles.kpiLabel}>Kopan Eşleşme (24s)</Text>
@@ -461,12 +584,16 @@ export default function AdminScreen() {
                     <Text style={styles.kpiValue}>{m?.totalMatches24h ?? 0}</Text>
                     <Text style={styles.kpiLabel}>Toplam Eşleşme (24s)</Text>
                   </View>
-                  <View style={styles.kpiCard}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => setActiveTab('push')}
+                    style={({ pressed }) => [styles.kpiCard, pressed && styles.pressed]}
+                  >
                     <Text style={styles.kpiValue}>{m?.pushTokensTotal ?? 0}</Text>
                     <Text style={styles.kpiLabel}>
-                      Push Token ({m?.pushTokensAndroid ?? 0}A / {m?.pushTokensIos ?? 0}i)
+                      Push Token ({m?.pushTokensAndroid ?? 0}A / {m?.pushTokensIos ?? 0}i) →
                     </Text>
-                  </View>
+                  </Pressable>
                   <View style={styles.kpiCard}>
                     <Text style={styles.kpiValue}>{m?.totalUsers ?? 0}</Text>
                     <Text style={styles.kpiLabel}>Toplam Kullanıcı</Text>
@@ -498,9 +625,10 @@ export default function AdminScreen() {
                   <Pressable
                     accessibilityRole="button"
                     onPress={() => setReportFilter('open_only')}
-                    style={[
+                    style={({ pressed }) => [
                       styles.filterChip,
                       reportFilter === 'open_only' && styles.filterChipActive,
+                      pressed && styles.pressed,
                     ]}
                   >
                     <Text
@@ -515,7 +643,11 @@ export default function AdminScreen() {
                   <Pressable
                     accessibilityRole="button"
                     onPress={() => setReportFilter('all')}
-                    style={[styles.filterChip, reportFilter === 'all' && styles.filterChipActive]}
+                    style={({ pressed }) => [
+                      styles.filterChip,
+                      reportFilter === 'all' && styles.filterChipActive,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text
                       style={[
@@ -563,8 +695,9 @@ export default function AdminScreen() {
                       </View>
 
                       <Text style={styles.itemSub}>
-                        Bildiren: {rep.reporter_nickname} → Bildirilen: {rep.reported_nickname} (Toplam{' '}
-                        {rep.reported_total_reports} rapor, {rep.reported_total_blocks} engel)
+                        Bildiren: {rep.reporter_nickname} → Bildirilen: {rep.reported_nickname}{' '}
+                        (Toplam {rep.reported_total_reports} rapor, {rep.reported_total_blocks}{' '}
+                        engel)
                       </Text>
 
                       {Boolean(rep.description) && (
@@ -574,32 +707,51 @@ export default function AdminScreen() {
                       )}
 
                       <View style={styles.actionBtnRow}>
-                        {(['reviewing', 'resolved', 'dismissed'] as AdminReportRow['status'][]).map(
-                          (targetStatus) => {
-                            const isCurrent = rep.status === targetStatus;
-                            return (
-                              <Pressable
-                                key={targetStatus}
-                                accessibilityRole="button"
-                                disabled={isCurrent || busyItemId === rep.id}
-                                onPress={() => void handleUpdateReport(rep.id, targetStatus)}
+                        {rep.conversation_id && (
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() =>
+                              void handleInspectConversation({
+                                conversationId: rep.conversation_id!,
+                                report: rep,
+                                title: `${rep.reporter_nickname} ↔ ${rep.reported_nickname}`,
+                              })
+                            }
+                            style={({ pressed }) => [styles.inspectBtn, pressed && styles.pressed]}
+                          >
+                            <Text style={styles.inspectBtnText}>Sohbeti İncele</Text>
+                          </Pressable>
+                        )}
+
+                        {ALL_REPORT_STATUSES.map((targetStatus) => {
+                          const isCurrent = rep.status === targetStatus;
+                          const isBusy = busyItemId === rep.id;
+                          return (
+                            <Pressable
+                              key={targetStatus}
+                              accessibilityRole="button"
+                              disabled={isCurrent || isBusy}
+                              onPress={() => void handleUpdateReport(rep.id, targetStatus)}
+                              style={({ pressed }) => [
+                                styles.smallActionBtn,
+                                isCurrent && styles.smallActionBtnActive,
+                                isBusy && !isCurrent && styles.disabled,
+                                pressed && !isCurrent && styles.pressed,
+                              ]}
+                            >
+                              <Text
                                 style={[
-                                  styles.smallActionBtn,
-                                  isCurrent && styles.smallActionBtnActive,
+                                  styles.smallActionText,
+                                  isCurrent && styles.smallActionTextActive,
                                 ]}
                               >
-                                <Text
-                                  style={[
-                                    styles.smallActionText,
-                                    isCurrent && styles.smallActionTextActive,
-                                  ]}
-                                >
-                                  {formatReportStatusLabel(targetStatus)}
-                                </Text>
-                              </Pressable>
-                            );
-                          },
-                        )}
+                                {isBusy && !isCurrent
+                                  ? '…'
+                                  : formatReportStatusLabel(targetStatus)}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
                       </View>
                     </View>
                   ))
@@ -609,10 +761,53 @@ export default function AdminScreen() {
 
             {activeTab === 'errors' && (
               <View style={styles.sectionStack}>
+                {/* Live Waiting Queue Diagnostics */}
+                <Text style={styles.sectionLabel}>
+                  CANLI EŞLEŞME KUYRUĞU ({m?.waitingQueue ?? 0})
+                </Text>
+                {waitingQueueList.length === 0 ? (
+                  <View style={styles.emptyCard}>
+                    <Text style={styles.emptyText}>
+                      {(m?.waitingQueue ?? 0) > 0
+                        ? `Kuyrukta ${m?.waitingQueue} kişi bekliyor. Detaylı eşleşmeme analizi için Phase 14 SQL dosyasını çalıştırın.`
+                        : 'Şu an eşleşme kuyruğunda bekleyen kullanıcı yok.'}
+                    </Text>
+                  </View>
+                ) : (
+                  waitingQueueList.map((q) => {
+                    const reasons: string[] = [];
+                    if (q.blocked_by_24h_cooldown) reasons.push('Son 24 saatte eşleştiler');
+                    if (q.blocked_by_report) reasons.push('Aralarında rapor kaydı var');
+                    if (q.blocked_by_user_block) reasons.push('Aralarında engelleme var');
+                    return (
+                      <View key={q.user_id} style={styles.itemCard}>
+                        <View style={styles.itemHeaderRow}>
+                          <Text style={styles.itemStrong}>{q.nickname}</Text>
+                          <Text style={styles.itemTime}>
+                            Kuyruğa giriş: {formatDateTime(q.queued_at)}
+                          </Text>
+                        </View>
+                        <Text style={styles.itemSub}>
+                          {reasons.length > 0
+                            ? `Eşleşmeme sebebi: ${reasons.join(' · ')}`
+                            : 'Uygun yeni eşleşme adayı bekleniyor.'}
+                        </Text>
+                      </View>
+                    );
+                  })
+                )}
+
                 <Text style={styles.sectionLabel}>HATA KATEGORİSİ FİLTRESİ</Text>
                 <View style={styles.filterRow}>
                   {(
-                    ['all', 'matchmaking', 'push', 'media', 'chat', 'system'] as ErrorCategoryFilter[]
+                    [
+                      'all',
+                      'matchmaking',
+                      'push',
+                      'media',
+                      'chat',
+                      'system',
+                    ] as ErrorCategoryFilter[]
                   ).map((cat) => {
                     const active = errorFilter === cat;
                     return (
@@ -620,9 +815,15 @@ export default function AdminScreen() {
                         key={cat}
                         accessibilityRole="button"
                         onPress={() => setErrorFilter(cat)}
-                        style={[styles.filterChip, active && styles.filterChipActive]}
+                        style={({ pressed }) => [
+                          styles.filterChip,
+                          active && styles.filterChipActive,
+                          pressed && styles.pressed,
+                        ]}
                       >
-                        <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                        <Text
+                          style={[styles.filterChipText, active && styles.filterChipTextActive]}
+                        >
                           {formatCategoryLabel(cat)}
                         </Text>
                       </Pressable>
@@ -631,7 +832,11 @@ export default function AdminScreen() {
                   <Pressable
                     accessibilityRole="button"
                     onPress={() => setShowResolvedErrors((v) => !v)}
-                    style={[styles.filterChip, showResolvedErrors && styles.filterChipActive]}
+                    style={({ pressed }) => [
+                      styles.filterChip,
+                      showResolvedErrors && styles.filterChipActive,
+                      pressed && styles.pressed,
+                    ]}
                   >
                     <Text
                       style={[
@@ -674,10 +879,18 @@ export default function AdminScreen() {
                           accessibilityRole="button"
                           disabled={busyItemId === err.id}
                           onPress={() => void handleToggleErrorResolved(err)}
-                          style={styles.smallActionBtn}
+                          style={({ pressed }) => [
+                            styles.smallActionBtn,
+                            busyItemId === err.id && styles.disabled,
+                            pressed && styles.pressed,
+                          ]}
                         >
                           <Text style={styles.smallActionText}>
-                            {err.resolved_at ? 'Yeniden aç' : 'Çözüldü işaretle'}
+                            {busyItemId === err.id
+                              ? '…'
+                              : err.resolved_at
+                                ? 'Yeniden aç'
+                                : 'Çözüldü işaretle'}
                           </Text>
                         </Pressable>
                       </View>
@@ -704,6 +917,20 @@ export default function AdminScreen() {
                         {match.ended_reason ? ` (${match.ended_reason})` : ''} · Çizim senkronu:{' '}
                         {match.intro_started_at ? 'Başladı' : 'Bekleniyor / Başlamadı'}
                       </Text>
+                      <View style={styles.actionBtnRow}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() =>
+                            void handleInspectConversation({
+                              conversationId: match.conversation_id,
+                              title: `${match.user_one_nickname} ↔ ${match.user_two_nickname}`,
+                            })
+                          }
+                          style={({ pressed }) => [styles.smallActionBtn, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.smallActionText}>Sohbeti İncele</Text>
+                        </Pressable>
+                      </View>
                     </View>
                   ))
                 )}
@@ -757,7 +984,7 @@ export default function AdminScreen() {
                         <Pressable
                           accessibilityRole="button"
                           onPress={() => void handleTestPush(tok.user_id)}
-                          style={styles.smallActionBtn}
+                          style={({ pressed }) => [styles.smallActionBtn, pressed && styles.pressed]}
                         >
                           <Text style={styles.smallActionText}>Test gönder</Text>
                         </Pressable>
@@ -800,12 +1027,16 @@ export default function AdminScreen() {
                 <Text style={styles.sectionLabel}>ADMİN GEÇİŞ ANAHTARINI DEĞİŞTİR</Text>
                 <View style={styles.itemCard}>
                   <TextInput
+                    nativeID="admin-new-passcode"
                     value={newPasscode}
                     onChangeText={setNewPasscode}
                     placeholder="Yeni geçiş anahtarı (en az 8 karakter)"
                     placeholderTextColor={AnonColors.taupe}
                     secureTextEntry
                     autoCapitalize="none"
+                    autoCorrect={false}
+                    autoComplete="off"
+                    textContentType="none"
                     style={styles.passcodeInput}
                   />
                   <Pressable
@@ -829,6 +1060,229 @@ export default function AdminScreen() {
           </ScrollView>
         </KeyboardAvoidingView>
       </SafeAreaView>
+
+      {/* Conversation Transcript & Drawings Inspector Modal */}
+      <Modal
+        visible={Boolean(inspectTarget)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setInspectTarget(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable
+            accessibilityLabel="Kapat"
+            onPress={() => setInspectTarget(null)}
+            style={styles.modalDismissLayer}
+          />
+          {inspectTarget && (
+            <View style={styles.inspectModalCard}>
+              <View style={styles.inspectHeader}>
+                <View style={styles.inspectHeaderCopy}>
+                  <Text style={styles.eyebrow}>SOHBET İNCELEME</Text>
+                  <Text numberOfLines={1} style={styles.inspectTitle}>
+                    {inspectTarget.title}
+                  </Text>
+                  {inspectTarget.report && (
+                    <Text style={styles.itemSub}>
+                      Sebep: {inspectTarget.report.reason}
+                      {inspectTarget.report.description
+                        ? ` · "${inspectTarget.report.description}"`
+                        : ''}
+                    </Text>
+                  )}
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Kapat"
+                  onPress={() => setInspectTarget(null)}
+                  style={({ pressed }) => [styles.modalCloseBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.modalCloseText}>✕</Text>
+                </Pressable>
+              </View>
+
+              {inspectTarget.report && (
+                <View style={styles.inspectReportBar}>
+                  {ALL_REPORT_STATUSES.map((st) => {
+                    const currentRep = inspectTarget.report!;
+                    const active = currentRep.status === st;
+                    return (
+                      <Pressable
+                        key={st}
+                        accessibilityRole="button"
+                        disabled={active || busyItemId === currentRep.id}
+                        onPress={() => void handleUpdateReport(currentRep.id, st)}
+                        style={({ pressed }) => [
+                          styles.smallActionBtn,
+                          active && styles.smallActionBtnActive,
+                          pressed && !active && styles.pressed,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.smallActionText,
+                            active && styles.smallActionTextActive,
+                          ]}
+                        >
+                          {formatReportStatusLabel(st)}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+
+              <ScrollView
+                style={styles.inspectScroll}
+                contentContainerStyle={styles.inspectBody}
+                showsVerticalScrollIndicator={false}
+              >
+                {isLoadingInspect ? (
+                  <Text style={styles.itemSub}>Sohbet geçmişi ve çizimler yükleniyor…</Text>
+                ) : inspectError ? (
+                  <View style={styles.alertBox}>
+                    <Text style={styles.alertTitle}>{inspectError}</Text>
+                  </View>
+                ) : !inspectDetails ? null : (
+                  <>
+                    {/* Drawings summary if any were not embedded in messages */}
+                    {inspectDetails.drawings.length > 0 && (
+                      <View style={styles.inspectSection}>
+                        <Text style={styles.sectionLabel}>
+                          TANIŞMA ÇİZİMLERİ ({inspectDetails.drawings.length})
+                        </Text>
+                        {inspectDetails.drawings.map((d) => {
+                          const isReported =
+                            inspectTarget.report?.reported_user_id === d.user_id;
+                          return (
+                            <View key={d.id} style={styles.inspectDrawingCard}>
+                              <View style={styles.itemHeaderRow}>
+                                <Text style={styles.itemStrong}>
+                                  {d.user_nickname}
+                                  {isReported ? ' (Bildirilen)' : ''}
+                                </Text>
+                                <Text style={styles.itemTime}>
+                                  {formatMessageClock(d.created_at)}
+                                </Text>
+                              </View>
+                              <Text style={styles.itemSub}>{d.prompt}</Text>
+                              <View style={styles.inspectDrawingWrap}>
+                                <DrawingPreview data={d.drawing_data} />
+                              </View>
+                            </View>
+                          );
+                        })}
+                      </View>
+                    )}
+
+                    <Text style={styles.sectionLabel}>
+                      MESAJ GEÇMİŞİ ({inspectDetails.messages.length})
+                    </Text>
+
+                    {inspectDetails.messages.length === 0 ? (
+                      <Text style={styles.itemSub}>Bu sohbette henüz mesaj bulunmuyor.</Text>
+                    ) : (
+                      inspectDetails.messages.map((msg) => {
+                        const isReportedSender =
+                          inspectTarget.report?.reported_user_id === msg.sender_id;
+                        const isReporterSender =
+                          inspectTarget.report?.reporter_id === msg.sender_id;
+                        const drawingId =
+                          msg.message_type === 'image' ? extractDrawingId(msg.media_path) : null;
+                        const storagePath = extractStoragePath(msg.media_path);
+                        const timeLabel = formatMessageClock(msg.created_at);
+
+                        return (
+                          <View
+                            key={msg.id}
+                            style={[
+                              styles.transcriptItem,
+                              isReportedSender && styles.transcriptItemReported,
+                            ]}
+                          >
+                            <View style={styles.itemHeaderRow}>
+                              <Text style={styles.itemStrong}>
+                                {msg.sender_nickname}
+                                {isReportedSender
+                                  ? ' · BİLDİRİLEN'
+                                  : isReporterSender
+                                    ? ' · BİLDİREN'
+                                    : ''}
+                                {msg.deleted_at ? ' · [SİLİNMİŞ]' : ''}
+                              </Text>
+                              <Text style={styles.itemTime}>{timeLabel}</Text>
+                            </View>
+
+                            {drawingId && drawingsMap[drawingId] ? (
+                              <Text style={styles.itemSub}>
+                                [Tanışma Çizimi] {drawingsMap[drawingId].prompt}
+                              </Text>
+                            ) : msg.message_type === 'image' && storagePath ? (
+                              <ChatImageBubble
+                                storagePath={storagePath}
+                                fromMe={false}
+                                timeLabel={timeLabel}
+                                onExpand={(url) => setExpandedPhotoUrl(url)}
+                              />
+                            ) : msg.message_type === 'voice' && storagePath ? (
+                              <VoiceMessageBubble
+                                storagePath={storagePath}
+                                durationFallback={msg.content}
+                                fromMe={false}
+                                timeLabel={timeLabel}
+                              />
+                            ) : (
+                              <Text style={styles.transcriptBody}>{msg.content}</Text>
+                            )}
+                          </View>
+                        );
+                      })
+                    )}
+                  </>
+                )}
+              </ScrollView>
+            </View>
+          )}
+        </View>
+      </Modal>
+
+      {/* Full-screen Photo Preview inside Admin Inspector */}
+      <Modal
+        visible={Boolean(expandedPhotoUrl)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setExpandedPhotoUrl(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable
+            accessibilityLabel="Kapat"
+            onPress={() => setExpandedPhotoUrl(null)}
+            style={styles.modalDismissLayer}
+          />
+          {expandedPhotoUrl && (
+            <View style={styles.photoModalCard}>
+              <View style={styles.inspectHeader}>
+                <Text style={styles.eyebrow}>RAPORLANAN FOTOĞRAF</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Kapat"
+                  onPress={() => setExpandedPhotoUrl(null)}
+                  style={styles.modalCloseBtn}
+                >
+                  <Text style={styles.modalCloseText}>✕</Text>
+                </Pressable>
+              </View>
+              <View style={styles.photoModalFrame}>
+                <Image
+                  source={{ uri: expandedPhotoUrl }}
+                  style={styles.photoModalImage}
+                  contentFit="contain"
+                />
+              </View>
+            </View>
+          )}
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -869,7 +1323,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  outlinePillText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700' },
+  outlinePillText: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    fontWeight: '700',
+  },
   darkPill: {
     minHeight: 34,
     paddingHorizontal: 13,
@@ -878,7 +1337,12 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  darkPillText: { color: AnonColors.white, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700' },
+  darkPillText: {
+    color: AnonColors.white,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    fontWeight: '700',
+  },
   loginContainer: {
     flexGrow: 1,
     justifyContent: 'center',
@@ -902,7 +1366,12 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     letterSpacing: 1.4,
   },
-  loginTitle: { color: AnonColors.ink, fontFamily: AnonFont.display, fontSize: 28, lineHeight: 33 },
+  loginTitle: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.display,
+    fontSize: 28,
+    lineHeight: 33,
+  },
   loginSubtitle: {
     color: AnonColors.mutedText,
     fontFamily: AnonFont.sans,
@@ -934,6 +1403,19 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '700',
   },
+  toastBox: {
+    marginTop: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: AnonRadius.sm,
+    backgroundColor: AnonColors.ink,
+  },
+  toastText: {
+    color: AnonColors.white,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    fontWeight: '700',
+  },
   alertBox: {
     padding: 12,
     borderRadius: AnonRadius.sm,
@@ -941,9 +1423,14 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AnonColors.taupeLight,
     gap: 4,
-    marginTop: 4,
+    marginTop: 8,
   },
-  alertTitle: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700' },
+  alertTitle: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    fontWeight: '700',
+  },
   alertDetail: {
     color: AnonColors.mutedText,
     fontFamily: AnonFont.sans,
@@ -988,7 +1475,12 @@ const styles = StyleSheet.create({
     backgroundColor: AnonColors.white,
   },
   tabBtnActive: { backgroundColor: AnonColors.ink, borderColor: AnonColors.ink },
-  tabBtnText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700' },
+  tabBtnText: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    fontWeight: '700',
+  },
   tabBtnTextActive: { color: AnonColors.white },
   dashboardContent: { paddingTop: AnonSpacing.md, paddingBottom: AnonSpacing.xxl },
   sectionStack: { gap: 10 },
@@ -1013,7 +1505,12 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   kpiValue: { color: AnonColors.ink, fontFamily: AnonFont.display, fontSize: 26, lineHeight: 30 },
-  kpiLabel: { color: AnonColors.mutedText, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '600' },
+  kpiLabel: {
+    color: AnonColors.mutedText,
+    fontFamily: AnonFont.sans,
+    fontSize: 11,
+    fontWeight: '600',
+  },
   filterRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
   filterChip: {
     paddingHorizontal: 11,
@@ -1024,7 +1521,12 @@ const styles = StyleSheet.create({
     backgroundColor: AnonColors.white,
   },
   filterChipActive: { backgroundColor: AnonColors.ink, borderColor: AnonColors.ink },
-  filterChipText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '700' },
+  filterChipText: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 11,
+    fontWeight: '700',
+  },
   filterChipTextActive: { color: AnonColors.white },
   emptyCard: {
     padding: AnonSpacing.lg,
@@ -1035,7 +1537,12 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   emptyTitle: { color: AnonColors.ink, fontFamily: AnonFont.display, fontSize: 18 },
-  emptyText: { color: AnonColors.mutedText, fontFamily: AnonFont.sans, fontSize: 12, lineHeight: 18 },
+  emptyText: {
+    color: AnonColors.mutedText,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    lineHeight: 18,
+  },
   itemCard: {
     backgroundColor: AnonColors.white,
     borderRadius: AnonRadius.md,
@@ -1064,7 +1571,12 @@ const styles = StyleSheet.create({
     borderRadius: AnonRadius.pill,
     backgroundColor: AnonColors.ink,
   },
-  statusPillText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 10, fontWeight: '800' },
+  statusPillText: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 10,
+    fontWeight: '800',
+  },
   statusPillTextUrgent: {
     color: AnonColors.white,
     fontFamily: AnonFont.sans,
@@ -1073,7 +1585,12 @@ const styles = StyleSheet.create({
   },
   itemStrong: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 13, fontWeight: '700' },
   itemTime: { color: AnonColors.taupe, fontFamily: AnonFont.sans, fontSize: 11 },
-  itemSub: { color: AnonColors.mutedText, fontFamily: AnonFont.sans, fontSize: 12, lineHeight: 17 },
+  itemSub: {
+    color: AnonColors.mutedText,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    lineHeight: 17,
+  },
   errorBodyText: { color: '#8C2F2B', fontFamily: AnonFont.sans, fontSize: 12, lineHeight: 18 },
   quoteBox: {
     padding: 10,
@@ -1084,6 +1601,18 @@ const styles = StyleSheet.create({
   },
   quoteText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, lineHeight: 18 },
   actionBtnRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 7, marginTop: 2 },
+  inspectBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: AnonRadius.pill,
+    backgroundColor: AnonColors.ink,
+  },
+  inspectBtnText: {
+    color: AnonColors.white,
+    fontFamily: AnonFont.sans,
+    fontSize: 11,
+    fontWeight: '800',
+  },
   smallActionBtn: {
     paddingHorizontal: 11,
     paddingVertical: 6,
@@ -1093,9 +1622,122 @@ const styles = StyleSheet.create({
     backgroundColor: AnonColors.ivory,
   },
   smallActionBtnActive: { backgroundColor: AnonColors.ink, borderColor: AnonColors.ink },
-  smallActionText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '700' },
+  smallActionText: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 11,
+    fontWeight: '700',
+  },
   smallActionTextActive: { color: AnonColors.white },
   feedbackText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, lineHeight: 18 },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(20, 19, 18, 0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: AnonSpacing.md,
+  },
+  modalDismissLayer: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
+  inspectModalCard: {
+    width: '100%',
+    maxWidth: 560,
+    maxHeight: '88%',
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.lg,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 1,
+  },
+  inspectHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  inspectHeaderCopy: { flex: 1, gap: 3 },
+  inspectTitle: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.display,
+    fontSize: 22,
+    lineHeight: 26,
+  },
+  inspectReportBar: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    paddingBottom: 8,
+    borderBottomWidth: 1,
+    borderColor: AnonColors.line,
+  },
+  inspectScroll: { flexGrow: 0 },
+  inspectBody: { gap: 10, paddingBottom: 10 },
+  inspectSection: { gap: 8 },
+  inspectDrawingCard: {
+    backgroundColor: AnonColors.white,
+    borderRadius: AnonRadius.md,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    padding: 10,
+    gap: 6,
+  },
+  inspectDrawingWrap: {
+    width: '100%',
+    maxHeight: 240,
+    borderRadius: AnonRadius.sm,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+  },
+  transcriptItem: {
+    backgroundColor: AnonColors.white,
+    borderRadius: AnonRadius.md,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    padding: 11,
+    gap: 6,
+  },
+  transcriptItemReported: {
+    borderColor: AnonColors.ink,
+    backgroundColor: '#FAF6F0',
+  },
+  transcriptBody: {
+    color: AnonColors.charcoal,
+    fontFamily: AnonFont.sans,
+    fontSize: 13,
+    lineHeight: 19,
+  },
+  modalCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  modalCloseText: { color: AnonColors.ink, fontSize: 14, fontWeight: '700' },
+  photoModalCard: {
+    width: '100%',
+    maxWidth: 460,
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.md,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 1,
+  },
+  photoModalFrame: {
+    width: '100%',
+    height: 420,
+    borderRadius: AnonRadius.md,
+    overflow: 'hidden',
+    backgroundColor: AnonColors.ink,
+  },
+  photoModalImage: { width: '100%', height: '100%' },
   disabled: { opacity: 0.52 },
-  pressed: { opacity: 0.74 },
+  pressed: { opacity: 0.72 },
 });

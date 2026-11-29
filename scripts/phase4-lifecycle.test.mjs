@@ -12,6 +12,7 @@ const phase10Sql = readFileSync(new URL('../supabase/migrations/20261128060000_p
 const phase11Sql = readFileSync(new URL('../supabase/migrations/20261128070000_phase_11_synchronized_draw_intro.sql', import.meta.url), 'utf8');
 const phase12Sql = readFileSync(new URL('../supabase/migrations/20261128080000_phase_12_chat_media_voice_and_message_push.sql', import.meta.url), 'utf8');
 const phase13Sql = readFileSync(new URL('../supabase/migrations/20261129000000_phase_13_admin_telemetry_and_push_fixes.sql', import.meta.url), 'utf8');
+const phase14Sql = readFileSync(new URL('../supabase/migrations/20261129030000_phase_14_admin_chat_inspector.sql', import.meta.url), 'utf8');
 const drawingsTs = readFileSync(new URL('../src/lib/drawings.ts', import.meta.url), 'utf8');
 
 test('matchmaking contract protects lifecycle and pairing invariants', () => {
@@ -106,4 +107,11 @@ test('phase 13 adds telemetry, push diagnostics, friendship push trigger, and se
   assert.match(phase13Sql, /revoke all on function public\.verify_admin_session\(text\) from public, anon, authenticated;/);
   assert.match(phase13Sql, /create or replace function public\.admin_login/);
   assert.match(phase13Sql, /create or replace function public\.admin_get_overview/);
+});
+
+test('phase 14 adds admin conversation inspector, admin media storage policy, and queue diagnostics', () => {
+  assert.match(phase14Sql, /create or replace function public\.is_active_admin/);
+  assert.match(phase14Sql, /create policy chat_media_select_admin on storage\.objects/);
+  assert.match(phase14Sql, /create or replace function public\.admin_get_conversation_details/);
+  assert.match(phase14Sql, /create or replace function public\.admin_get_waiting_queue_diagnostics/);
 });

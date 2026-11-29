@@ -1,3 +1,6 @@
+import { Platform } from 'react-native';
+
+import type { DrawingData } from '@/lib/drawings';
 import { supabase } from '@/lib/supabase';
 import { extractErrorMessage } from '@/lib/telemetry';
 
@@ -98,14 +101,102 @@ export type AdminOverviewPayload = {
   moderationEvents: AdminModerationEventRow[];
 };
 
+export type AdminWaitingQueueItem = {
+  user_id: string;
+  nickname: string;
+  queued_at: string;
+  blocked_by_24h_cooldown: boolean;
+  blocked_by_report: boolean;
+  blocked_by_user_block: boolean;
+};
+
+export type AdminConversationMessage = {
+  id: string;
+  sender_id: string;
+  sender_nickname: string;
+  message_type: 'text' | 'image' | 'voice';
+  content: string;
+  media_path: string | null;
+  created_at: string;
+  deleted_at: string | null;
+};
+
+export type AdminConversationDrawing = {
+  id: string;
+  user_id: string;
+  user_nickname: string;
+  prompt: string;
+  drawing_data: DrawingData;
+  is_ready: boolean;
+  created_at: string;
+};
+
+export type AdminConversationDetails = {
+  conversation: {
+    id: string;
+    type: 'random' | 'direct';
+    created_at: string;
+    updated_at: string;
+  };
+  participants: {
+    user_id: string;
+    nickname: string;
+    joined_at: string;
+  }[];
+  messages: AdminConversationMessage[];
+  drawings: AdminConversationDrawing[];
+  reports: {
+    id: string;
+    reporter_id: string;
+    reporter_nickname: string;
+    reported_user_id: string;
+    reported_nickname: string;
+    reason: string;
+    description: string;
+    status: AdminReportRow['status'];
+    created_at: string;
+  }[];
+};
+
+const WEB_ADMIN_SESSION_KEY = 'some1:admin_session_token';
 let memoryAdminToken: string | null = null;
 
 export function getCachedAdminToken(): string | null {
-  return memoryAdminToken;
+  if (memoryAdminToken) return memoryAdminToken;
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && window.sessionStorage) {
+    try {
+      const saved = window.sessionStorage.getItem(WEB_ADMIN_SESSION_KEY);
+      if (saved) {
+        memoryAdminToken = saved;
+        return saved;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return null;
 }
 
 export function clearCachedAdminToken(): void {
   memoryAdminToken = null;
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && window.sessionStorage) {
+    try {
+      window.sessionStorage.removeItem(WEB_ADMIN_SESSION_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+function setCachedAdminToken(token: string): void {
+  memoryAdminToken = token;
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && window.sessionStorage) {
+    try {
+      window.sessionStorage.setItem(WEB_ADMIN_SESSION_KEY, token);
+    } catch {
+      // Ignore storage errors
+    }
+  }
 }
 
 export function isAdminMigrationMissingError(error: unknown): boolean {
@@ -132,7 +223,7 @@ export async function loginAdmin(passcode: string): Promise<{ token: string; exp
     throw new Error('ADMIN_SESSION_INVALID');
   }
 
-  memoryAdminToken = row.session_token;
+  setCachedAdminToken(row.session_token);
   return {
     token: row.session_token,
     expiresAt: row.expires_at ?? '',
@@ -140,7 +231,7 @@ export async function loginAdmin(passcode: string): Promise<{ token: string; exp
 }
 
 export async function logoutAdmin(token: string | null): Promise<void> {
-  memoryAdminToken = null;
+  clearCachedAdminToken();
   if (!token) return;
   try {
     await supabase.rpc('admin_logout', { p_admin_token: token });
@@ -160,6 +251,31 @@ export async function fetchAdminOverview(token: string): Promise<AdminOverviewPa
   }
 
   return data as AdminOverviewPayload;
+}
+
+export async function fetchAdminWaitingQueueDiagnostics(
+  token: string,
+): Promise<AdminWaitingQueueItem[]> {
+  const { data, error } = await supabase.rpc('admin_get_waiting_queue_diagnostics', {
+    p_admin_token: token,
+  });
+  if (error) throw error;
+  return Array.isArray(data) ? (data as AdminWaitingQueueItem[]) : [];
+}
+
+export async function fetchAdminConversationDetails(
+  token: string,
+  conversationId: string,
+): Promise<AdminConversationDetails> {
+  const { data, error } = await supabase.rpc('admin_get_conversation_details', {
+    p_admin_token: token,
+    p_conversation_id: conversationId,
+  });
+  if (error) throw error;
+  if (!data || typeof data !== 'object') {
+    throw new Error('CONVERSATION_NOT_FOUND');
+  }
+  return data as AdminConversationDetails;
 }
 
 export async function updateAdminReportStatus(

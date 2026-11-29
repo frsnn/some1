@@ -162,6 +162,12 @@ export default function ChatScreen() {
   const [leaveError, setLeaveError] = useState(false);
   const [matchState, setMatchState] = useState<MatchState | null>(null);
   const [partnerPresence, setPartnerPresence] = useState<PartnerPresence>('connecting');
+  const [isPartnerTyping, setIsPartnerTyping] = useState(false);
+
+  const partnerTypingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selfTypingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingSentAtRef = useRef<number>(0);
+  const isSelfTypingRef = useRef<boolean>(false);
 
   // Friendship state for in-chat friend request flow (random mode only)
   const [friendship, setFriendship] = useState<Friendship | null>(null);
@@ -218,6 +224,9 @@ export default function ChatScreen() {
       : 'Bu sohbet sona erdi.';
 
   const presenceVisual = (() => {
+    if (isPartnerTyping && !isEnded) {
+      return { label: 'yazıyor...', dotStyle: styles.onlineDot, textStyle: styles.typingHeaderText };
+    }
     if (isDirectMode) {
       if (partnerPresence === 'active') {
         return { label: 'şimdi burada', dotStyle: styles.onlineDot, textStyle: styles.onlineText };
@@ -357,6 +366,10 @@ export default function ChatScreen() {
     const unsubscribeMessages = subscribeToConversationMessages(
       conversationId,
       (incoming) => {
+        if (incoming.senderId !== userId) {
+          setIsPartnerTyping(false);
+          if (partnerTypingTimeoutRef.current) clearTimeout(partnerTypingTimeoutRef.current);
+        }
         setMessages((current) => mergeMessage(current, incoming));
       },
       (updated) => {
@@ -404,7 +417,7 @@ export default function ChatScreen() {
       unsubscribeMessages();
       unsubscribeDrawings();
     };
-  }, [conversationId, isDirectMode, loadDrawings, loadMessages, reconcileMatch]);
+  }, [conversationId, isDirectMode, loadDrawings, loadMessages, reconcileMatch, userId]);
 
   // Conversation-scoped Realtime Presence (active / away "dışarıda" / closed-app "sohbetten ayrıldı")
   useEffect(() => {
@@ -443,6 +456,19 @@ export default function ChatScreen() {
       .on('presence', { event: 'sync' }, syncPartnerPresence)
       .on('presence', { event: 'join' }, syncPartnerPresence)
       .on('presence', { event: 'leave' }, syncPartnerPresence)
+      .on('broadcast', { event: 'typing' }, ({ payload }) => {
+        const data = payload as { user_id?: string; is_typing?: boolean } | undefined;
+        if (!data?.user_id || data.user_id === userId) return;
+        if (partnerTypingTimeoutRef.current) clearTimeout(partnerTypingTimeoutRef.current);
+        if (data.is_typing) {
+          setIsPartnerTyping(true);
+          partnerTypingTimeoutRef.current = setTimeout(() => {
+            setIsPartnerTyping(false);
+          }, 3500);
+        } else {
+          setIsPartnerTyping(false);
+        }
+      })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           const isHidden =
@@ -501,6 +527,9 @@ export default function ChatScreen() {
 
     return () => {
       conversationChannelRef.current = null;
+      if (partnerTypingTimeoutRef.current) clearTimeout(partnerTypingTimeoutRef.current);
+      if (selfTypingTimeoutRef.current) clearTimeout(selfTypingTimeoutRef.current);
+      isSelfTypingRef.current = false;
       appStateSub.remove();
       if (Platform.OS === 'web' && typeof document !== 'undefined' && typeof window !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibility);
@@ -556,15 +585,68 @@ export default function ChatScreen() {
   }, [friendship, isDirectMode, messages]);
 
   useEffect(() => {
-    if (timeline.length > 0) {
+    if (timeline.length > 0 || isPartnerTyping) {
       scrollViewRef.current?.scrollToEnd({ animated: true });
     }
-  }, [timeline.length]);
+  }, [isPartnerTyping, timeline.length]);
+
+  const broadcastTyping = useCallback(
+    (isTyping: boolean) => {
+      const ch = conversationChannelRef.current;
+      if (!ch || !userId) return;
+      void ch
+        .send({
+          type: 'broadcast',
+          event: 'typing',
+          payload: { user_id: userId, is_typing: isTyping },
+        })
+        .catch(() => undefined);
+    },
+    [userId],
+  );
+
+  const stopSelfTyping = useCallback(() => {
+    if (selfTypingTimeoutRef.current) {
+      clearTimeout(selfTypingTimeoutRef.current);
+      selfTypingTimeoutRef.current = null;
+    }
+    if (isSelfTypingRef.current) {
+      isSelfTypingRef.current = false;
+      broadcastTyping(false);
+    }
+  }, [broadcastTyping]);
+
+  const handleDraftChange = useCallback(
+    (nextText: string) => {
+      setDraft(nextText);
+      if (isEnded) {
+        stopSelfTyping();
+        return;
+      }
+      if (nextText.trim().length > 0) {
+        const now = Date.now();
+        if (!isSelfTypingRef.current || now - lastTypingSentAtRef.current >= 1200) {
+          isSelfTypingRef.current = true;
+          lastTypingSentAtRef.current = now;
+          broadcastTyping(true);
+        }
+        if (selfTypingTimeoutRef.current) clearTimeout(selfTypingTimeoutRef.current);
+        selfTypingTimeoutRef.current = setTimeout(() => {
+          isSelfTypingRef.current = false;
+          broadcastTyping(false);
+        }, 2400);
+      } else {
+        stopSelfTyping();
+      }
+    },
+    [broadcastTyping, isEnded, stopSelfTyping],
+  );
 
   const sendMessage = async () => {
     const text = draft.trim();
     if (!text || !conversationId || !userId || isSending || isMediaBusy || isEnded) return;
 
+    stopSelfTyping();
     setIsSending(true);
     setSendError(null);
     setDraft('');
@@ -1190,6 +1272,15 @@ export default function ChatScreen() {
               );
             })}
 
+            {isPartnerTyping && !isEnded && (
+              <View style={styles.messageRow}>
+                <View style={[styles.bubble, styles.partnerBubble, styles.typingBubble]}>
+                  <View style={styles.typingDot} />
+                  <Text style={styles.typingBubbleText}>{partnerDisplayName} yazıyor...</Text>
+                </View>
+              </View>
+            )}
+
             {uploadingKind && (
               <View style={styles.recordingHint}>
                 <View style={styles.recordingDot} />
@@ -1258,7 +1349,8 @@ export default function ChatScreen() {
                     accessibilityLabel="Mesajın"
                     editable={!isEnded}
                     value={draft}
-                    onChangeText={setDraft}
+                    onChangeText={handleDraftChange}
+                    onBlur={stopSelfTyping}
                     onKeyPress={handleInputKeyPress}
                     placeholder={isEnded ? 'Bu sohbet sona erdi' : 'Bir şey söyle...'}
                     placeholderTextColor={AnonColors.taupe}
@@ -1671,6 +1763,7 @@ const styles = StyleSheet.create({
   awayDot: { backgroundColor: AnonColors.away },
   offlineDot: { backgroundColor: AnonColors.taupe },
   onlineText: { color: AnonColors.success, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '700' },
+  typingHeaderText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '800' },
   awayText: { color: AnonColors.away },
   offlineText: { color: AnonColors.taupe },
   friendButton: {
@@ -1769,6 +1862,19 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: AnonColors.line,
     borderBottomLeftRadius: 5,
+  },
+  typingBubble: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingVertical: 9,
+  },
+  typingDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: AnonColors.success },
+  typingBubbleText: {
+    color: AnonColors.mutedText,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    fontWeight: '700',
   },
   ownBubble: { backgroundColor: AnonColors.burgundy, borderBottomRightRadius: 5 },
   messageText: { color: AnonColors.charcoal, fontFamily: AnonFont.sans, fontSize: 14, lineHeight: 20 },
