@@ -1,11 +1,34 @@
+import {
+  RecordingPresets,
+  requestRecordingPermissionsAsync,
+  setAudioModeAsync,
+  useAudioRecorder,
+} from 'expo-audio';
+import { Image } from 'expo-image';
+import * as ImagePicker from 'expo-image-picker';
 import { router, useLocalSearchParams } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
-import { AppState, BackHandler, Keyboard, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type TextInputProps } from 'react-native';
+import {
+  AppState,
+  BackHandler,
+  Keyboard,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+  type TextInputProps,
+} from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { ChatImageBubble } from '@/components/anon/chat-image-bubble';
 import { DrawingPreview } from '@/components/anon/drawing-preview';
+import { VoiceMessageBubble } from '@/components/anon/voice-message-bubble';
 import { AnonColors, AnonFont, AnonRadius, AnonSpacing } from '@/constants/anon-theme';
 import {
   extractDrawingId,
@@ -29,16 +52,26 @@ import {
   type MatchState,
 } from '@/lib/matching';
 import {
+  extractStoragePath,
   fetchConversationMessages,
+  formatAudioDuration,
   sendTextMessage,
   subscribeToConversationMessages,
+  uploadAndSendImageMessage,
+  uploadAndSendVoiceMessage,
   type ChatMessage,
 } from '@/lib/messages';
-import { presentSocialNotificationImmediate } from '@/lib/notifications';
+import {
+  presentSocialNotificationImmediate,
+  setActiveChatConversationId,
+} from '@/lib/notifications';
 import { blockUser, REPORT_REASONS, submitUserReport } from '@/lib/safety';
 import { supabase } from '@/lib/supabase';
+import { reportClientError } from '@/lib/telemetry';
 import { useAuth } from '@/providers/auth-provider';
 import { useSettings } from '@/providers/settings-provider';
+
+const MAX_VOICE_SECONDS = 120;
 
 type PartnerPresence = 'connecting' | 'active' | 'away' | 'hidden' | 'left';
 type ConversationPresenceMeta = { user_id?: string; state?: 'active' | 'away' | 'hidden' };
@@ -81,9 +114,20 @@ export default function ChatScreen() {
   const scrollViewRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const partnerEverPresentRef = useRef(false);
 
+  const audioRecorder = useAudioRecorder(RecordingPresets.HIGH_QUALITY);
+  const recordingStartedAtRef = useRef<number | null>(null);
+  const isStoppingVoiceRef = useRef(false);
+
   useEffect(() => {
     accessTokenRef.current = session?.access_token ?? null;
   }, [session?.access_token]);
+
+  useEffect(() => {
+    setActiveChatConversationId(conversationId ?? null);
+    return () => {
+      setActiveChatConversationId(null);
+    };
+  }, [conversationId]);
 
   useEffect(() => {
     showActiveStatusRef.current = settings.showActiveStatus;
@@ -106,8 +150,14 @@ export default function ChatScreen() {
   const [draft, setDraft] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
-  const [isRecording, setIsRecording] = useState(false);
-  const [attachmentReady, setAttachmentReady] = useState(false);
+
+  // Media (camera + gallery) & Voice message state
+  const [showMediaSheet, setShowMediaSheet] = useState(false);
+  const [uploadingKind, setUploadingKind] = useState<'image' | 'voice' | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [expandedPhotoUrl, setExpandedPhotoUrl] = useState<string | null>(null);
+
   const [isLeaving, setIsLeaving] = useState(false);
   const [leaveError, setLeaveError] = useState(false);
   const [matchState, setMatchState] = useState<MatchState | null>(null);
@@ -156,8 +206,10 @@ export default function ChatScreen() {
   }, []);
 
   const isMatchEnded = !isDirectMode && matchState !== null && matchState.status !== 'active';
-  const partnerLeftByMatch = isMatchEnded && matchState.endedReason === 'left' && matchState.endedByUserId !== userId;
+  const partnerLeftByMatch =
+    isMatchEnded && matchState.endedReason === 'left' && matchState.endedByUserId !== userId;
   const isEnded = isMatchEnded;
+  const isMediaBusy = uploadingKind !== null;
 
   const endedMessage = !isEnded
     ? null
@@ -187,7 +239,6 @@ export default function ChatScreen() {
     if (partnerPresence === 'hidden') {
       return { label: 'durum gizli', dotStyle: styles.offlineDot, textStyle: styles.offlineText };
     }
-    // Minimized tab / backgrounded app (explicit 'away' or paused background socket while match is still active)
     if (partnerPresence === 'away' || partnerPresence === 'left') {
       return { label: 'dışarıda', dotStyle: styles.awayDot, textStyle: styles.awayText };
     }
@@ -229,6 +280,42 @@ export default function ChatScreen() {
     if (state) setMatchState(state);
   }, [conversationId, isDirectMode]);
 
+  // Recover pending camera/gallery result on Android if MainActivity was recreated during capture
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !conversationId || !userId) return;
+    let active = true;
+    void ImagePicker.getPendingResultAsync()
+      .then((pending) => {
+        if (!active || !pending || 'code' in pending || pending.canceled || !pending.assets?.[0]) {
+          return;
+        }
+        const asset = pending.assets[0];
+        setUploadingKind('image');
+        setSendError(null);
+        void uploadAndSendImageMessage({
+          conversationId,
+          senderId: userId,
+          uri: asset.uri,
+          mimeType: asset.mimeType,
+          base64: asset.base64,
+        })
+          .then((inserted) => {
+            if (active) setMessages((current) => mergeMessage(current, inserted));
+          })
+          .catch(() => {
+            if (active) setSendError('Fotoğraf gönderilemedi. Tekrar dene.');
+          })
+          .finally(() => {
+            if (active) setUploadingKind(null);
+          });
+      })
+      .catch(() => undefined);
+
+    return () => {
+      active = false;
+    };
+  }, [conversationId, userId]);
+
   // Resolve partnerId if not passed via route params (random mode)
   useEffect(() => {
     if (resolvedPartnerId || !conversationId || isDirectMode) return;
@@ -258,14 +345,14 @@ export default function ChatScreen() {
     const unsubscribeMatch = isDirectMode
       ? () => undefined
       : subscribeToMatch(
-        conversationId,
-        (state) => {
-          setMatchState(state);
-        },
-        (status) => {
-          if (status === 'SUBSCRIBED') void reconcileMatch();
-        },
-      );
+          conversationId,
+          (state) => {
+            setMatchState(state);
+          },
+          (status) => {
+            if (status === 'SUBSCRIBED') void reconcileMatch();
+          },
+        );
 
     const unsubscribeMessages = subscribeToConversationMessages(
       conversationId,
@@ -462,7 +549,7 @@ export default function ChatScreen() {
       items.push({
         kind: 'friendship',
         sortKey: friendship.status === 'pending' ? friendship.createdAt : friendship.updatedAt,
-        friendship,
+      friendship,
       });
     }
     return items.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
@@ -476,7 +563,7 @@ export default function ChatScreen() {
 
   const sendMessage = async () => {
     const text = draft.trim();
-    if (!text || !conversationId || !userId || isSending || isEnded) return;
+    if (!text || !conversationId || !userId || isSending || isMediaBusy || isEnded) return;
 
     setIsSending(true);
     setSendError(null);
@@ -491,6 +578,194 @@ export default function ChatScreen() {
       setIsSending(false);
     }
   };
+
+  // Photo picker (Gallery or Camera)
+  const handlePickMedia = async (source: 'camera' | 'gallery') => {
+    setShowMediaSheet(false);
+    if (!conversationId || !userId || isEnded || isMediaBusy) return;
+
+    setSendError(null);
+    try {
+      if (Platform.OS !== 'web') {
+        if (source === 'camera') {
+          const perm = await ImagePicker.requestCameraPermissionsAsync();
+          if (!perm.granted) {
+            setSendError('Fotoğraf çekebilmek için kamera iznine izin vermen gerekiyor.');
+            return;
+          }
+        } else {
+          const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+          if (!perm.granted) {
+            setSendError('Görsel seçebilmek için fotoğraf galerisi iznine izin vermen gerekiyor.');
+            return;
+          }
+        }
+      }
+
+      const pickerOptions: ImagePicker.ImagePickerOptions = {
+        mediaTypes: ['images'],
+        quality: 0.82,
+      };
+
+      const result =
+        source === 'camera'
+          ? await ImagePicker.launchCameraAsync(pickerOptions)
+          : await ImagePicker.launchImageLibraryAsync(pickerOptions);
+
+      if (result.canceled || !result.assets?.[0]) {
+        return;
+      }
+
+      const asset = result.assets[0];
+      setUploadingKind('image');
+      const inserted = await uploadAndSendImageMessage({
+        conversationId,
+        senderId: userId,
+        uri: asset.uri,
+        mimeType: asset.mimeType,
+        base64: asset.base64,
+      });
+      setMessages((current) => mergeMessage(current, inserted));
+    } catch (error) {
+      reportClientError({
+        category: 'media',
+        operation: source === 'camera' ? 'pickCameraImage' : 'pickGalleryImage',
+        error,
+        metadata: { conversationId },
+      });
+      setSendError('Fotoğraf gönderilemedi. Lütfen tekrar dene.');
+    } finally {
+      setUploadingKind(null);
+    }
+  };
+
+  // Voice recording start / cancel / finish & send
+  const startVoiceRecording = async () => {
+    if (!conversationId || !userId || isEnded || isMediaBusy || isRecordingVoice) return;
+
+    Keyboard.dismiss();
+    setSendError(null);
+    try {
+      const perm = await requestRecordingPermissionsAsync();
+      if (!perm.granted) {
+        setSendError('Sesli mesaj gönderebilmek için mikrofon erişimine izin vermen gerekiyor.');
+        return;
+      }
+
+      await setAudioModeAsync({
+        allowsRecording: true,
+        playsInSilentMode: true,
+      });
+
+      await audioRecorder.prepareToRecordAsync();
+      audioRecorder.record();
+
+      recordingStartedAtRef.current = Date.now();
+      setRecordingSeconds(0);
+      setIsRecordingVoice(true);
+    } catch (error) {
+      reportClientError({
+        category: 'media',
+        operation: 'startVoiceRecording',
+        error,
+        metadata: { conversationId },
+      });
+      setIsRecordingVoice(false);
+      recordingStartedAtRef.current = null;
+      setSendError('Ses kaydı başlatılamadı. Mikrofon bağlantısını kontrol et.');
+    }
+  };
+
+  const cancelVoiceRecording = useCallback(async () => {
+    if (isStoppingVoiceRef.current) return;
+    isStoppingVoiceRef.current = true;
+    recordingStartedAtRef.current = null;
+    setIsRecordingVoice(false);
+    setRecordingSeconds(0);
+    try {
+      if (audioRecorder.isRecording) {
+        await audioRecorder.stop();
+      }
+      await setAudioModeAsync({
+        allowsRecording: false,
+        playsInSilentMode: true,
+      });
+    } catch {
+      // Ignore cleanup errors when discarding recording
+    } finally {
+      isStoppingVoiceRef.current = false;
+    }
+  }, [audioRecorder]);
+
+  const finishAndSendVoiceRecording = useCallback(async () => {
+    if (!conversationId || !userId || isStoppingVoiceRef.current) return;
+    isStoppingVoiceRef.current = true;
+
+    const startedMs = recordingStartedAtRef.current ?? Date.now();
+    const durationSec = Math.max(1, Math.round((Date.now() - startedMs) / 1000));
+    recordingStartedAtRef.current = null;
+    setIsRecordingVoice(false);
+    setRecordingSeconds(0);
+    setSendError(null);
+
+    try {
+      await audioRecorder.stop();
+      await setAudioModeAsync({
+        allowsRecording: false,
+        playsInSilentMode: true,
+      }).catch(() => undefined);
+
+      const recordedUri = audioRecorder.uri ?? audioRecorder.getStatus().url;
+      if (!recordedUri) {
+        throw new Error('VOICE_RECORDING_URI_MISSING');
+      }
+
+      setUploadingKind('voice');
+      const inserted = await uploadAndSendVoiceMessage({
+        conversationId,
+        senderId: userId,
+        uri: recordedUri,
+        durationSeconds: durationSec,
+      });
+      setMessages((current) => mergeMessage(current, inserted));
+    } catch (error) {
+      reportClientError({
+        category: 'media',
+        operation: 'finishAndSendVoiceRecording',
+        error,
+        metadata: { conversationId, durationSec },
+      });
+      setSendError('Sesli mesaj gönderilemedi. Tekrar dene.');
+    } finally {
+      setUploadingKind(null);
+      isStoppingVoiceRef.current = false;
+    }
+  }, [audioRecorder, conversationId, userId]);
+
+  // Wall-clock voice recording timer + auto-finish at 2:00 max
+  useEffect(() => {
+    if (!isRecordingVoice) return;
+
+    const tick = () => {
+      if (recordingStartedAtRef.current === null) return;
+      const secs = Math.max(0, Math.floor((Date.now() - recordingStartedAtRef.current) / 1000));
+      setRecordingSeconds(secs);
+      if (secs >= MAX_VOICE_SECONDS) {
+        void finishAndSendVoiceRecording();
+      }
+    };
+
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+  }, [finishAndSendVoiceRecording, isRecordingVoice]);
+
+  // Cancel active recording automatically if match ends while recording
+  useEffect(() => {
+    if (isEnded && isRecordingVoice) {
+      void cancelVoiceRecording();
+    }
+  }, [cancelVoiceRecording, isEnded, isRecordingVoice]);
 
   const handleInputKeyPress: NonNullable<TextInputProps['onKeyPress']> = (event) => {
     if (Platform.OS !== 'web') return;
@@ -529,6 +804,9 @@ export default function ChatScreen() {
 
   const exitConversation = async () => {
     setShowExitConfirm(false);
+    if (isRecordingVoice) {
+      await cancelVoiceRecording();
+    }
     if (isDirectMode) {
       router.replace('/friends');
       return;
@@ -639,12 +917,18 @@ export default function ChatScreen() {
       <SafeAreaView edges={['top', 'left', 'right']} style={styles.safeArea}>
         <View style={styles.header}>
           <View style={styles.partnerBlock}>
-            <View style={styles.avatar}><Text style={styles.avatarText}>{partnerInitial}</Text></View>
+            <View style={styles.avatar}>
+              <Text style={styles.avatarText}>{partnerInitial}</Text>
+            </View>
             <View style={styles.partnerMeta}>
-              <Text numberOfLines={1} ellipsizeMode="tail" style={styles.partnerName}>{partnerDisplayName}</Text>
+              <Text numberOfLines={1} ellipsizeMode="tail" style={styles.partnerName}>
+                {partnerDisplayName}
+              </Text>
               <View style={styles.onlineRow}>
                 <View style={[styles.onlineDot, presenceVisual.dotStyle]} />
-                <Text numberOfLines={1} style={[styles.onlineText, presenceVisual.textStyle]}>{presenceVisual.label}</Text>
+                <Text numberOfLines={1} style={[styles.onlineText, presenceVisual.textStyle]}>
+                  {presenceVisual.label}
+                </Text>
               </View>
             </View>
           </View>
@@ -696,7 +980,9 @@ export default function ChatScreen() {
             )}
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={isDirectMode ? 'Arkadaşlara dön' : isEnded ? 'Keşfete dön' : 'Sohbetten çık'}
+              accessibilityLabel={
+                isDirectMode ? 'Arkadaşlara dön' : isEnded ? 'Keşfete dön' : 'Sohbetten çık'
+              }
               disabled={isLeaving}
               onPress={requestExitConversation}
               hitSlop={10}
@@ -723,14 +1009,20 @@ export default function ChatScreen() {
             style={styles.leaveError}
           >
             <Text style={styles.leaveErrorText}>
-              {endedMessage ? `${endedMessage} · Keşfete dön` : 'Sohbet sonlandırılamadı · Tekrar dene'}
+              {endedMessage
+                ? `${endedMessage} · Keşfete dön`
+                : 'Sohbet sonlandırılamadı · Tekrar dene'}
             </Text>
           </Pressable>
         )}
         {sendError && !endedMessage && (
-          <View style={styles.leaveError}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setSendError(null)}
+            style={styles.leaveError}
+          >
             <Text style={styles.leaveErrorText}>{sendError}</Text>
-          </View>
+          </Pressable>
         )}
         <View style={styles.chatArea}>
           <ScrollView
@@ -744,7 +1036,7 @@ export default function ChatScreen() {
               <View style={styles.emptyState}>
                 <Text style={styles.emptyTitle}>Sohbet kapısı açıldı.</Text>
                 <Text style={styles.emptySubtitle}>
-                  İlk mesajı yazarak sohbeti başlatabilirsin.
+                  İlk mesajı, fotoğrafı veya sesli mesajı göndererek sohbeti başlatabilirsin.
                 </Text>
               </View>
             )}
@@ -752,50 +1044,98 @@ export default function ChatScreen() {
               if (item.kind === 'message') {
                 const { message } = item;
                 const fromMe = message.senderId === userId;
-                const drawingId = message.messageType === 'image' ? extractDrawingId(message.mediaPath) : null;
-                const drawing = drawingId ? drawingsById[drawingId] : null;
+                const timeLabel = formatMessageTime(message.createdAt);
 
-                if (drawing) {
-                  return (
-                    <View key={message.id} style={[styles.messageRow, fromMe && styles.ownMessageRow]}>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="Çizimi büyük görüntüle"
-                        onPress={() => setExpandedDrawing({ drawing, fromMe })}
-                        style={({ pressed }) => [
-                          styles.drawingBubble,
-                          fromMe ? styles.ownBubble : styles.partnerBubble,
-                          pressed && styles.pressed,
-                        ]}
+                if (message.messageType === 'image') {
+                  const drawingId = extractDrawingId(message.mediaPath);
+                  const drawing = drawingId ? drawingsById[drawingId] : null;
+
+                  if (drawing) {
+                    return (
+                      <View
+                        key={message.id}
+                        style={[styles.messageRow, fromMe && styles.ownMessageRow]}
                       >
-                        <Text
-                          numberOfLines={2}
-                          style={[styles.drawingPromptCaption, fromMe && styles.ownDrawingCaption]}
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Çizimi büyük görüntüle"
+                          onPress={() => setExpandedDrawing({ drawing, fromMe })}
+                          style={({ pressed }) => [
+                            styles.drawingBubble,
+                            fromMe ? styles.ownBubble : styles.partnerBubble,
+                            pressed && styles.pressed,
+                          ]}
                         >
-                          {drawing.prompt}
-                        </Text>
-                        <View style={styles.drawingThumbWrap}>
-                          <DrawingPreview data={drawing.drawingData} />
-                        </View>
-                        <View style={styles.drawingFooterRow}>
-                          <Text style={[styles.drawingTapHint, fromMe && styles.ownMessageTime]}>
-                            Büyütmek için dokun
+                          <Text
+                            numberOfLines={2}
+                            style={[
+                              styles.drawingPromptCaption,
+                              fromMe && styles.ownDrawingCaption,
+                            ]}
+                          >
+                            {drawing.prompt}
                           </Text>
-                          <Text style={[styles.messageTime, fromMe && styles.ownMessageTime]}>
-                            {formatMessageTime(message.createdAt)}
-                          </Text>
-                        </View>
-                      </Pressable>
-                    </View>
-                  );
+                          <View style={styles.drawingThumbWrap}>
+                            <DrawingPreview data={drawing.drawingData} />
+                          </View>
+                          <View style={styles.drawingFooterRow}>
+                            <Text style={[styles.drawingTapHint, fromMe && styles.ownMessageTime]}>
+                              Büyütmek için dokun
+                            </Text>
+                            <Text style={[styles.messageTime, fromMe && styles.ownMessageTime]}>
+                              {timeLabel}
+                            </Text>
+                          </View>
+                        </Pressable>
+                      </View>
+                    );
+                  }
+
+                  const storageImagePath = extractStoragePath(message.mediaPath);
+                  if (storageImagePath) {
+                    return (
+                      <View
+                        key={message.id}
+                        style={[styles.messageRow, fromMe && styles.ownMessageRow]}
+                      >
+                        <ChatImageBubble
+                          storagePath={storageImagePath}
+                          fromMe={fromMe}
+                          timeLabel={timeLabel}
+                          onExpand={(url) => setExpandedPhotoUrl(url)}
+                        />
+                      </View>
+                    );
+                  }
+                }
+
+                if (message.messageType === 'voice') {
+                  const storageVoicePath = extractStoragePath(message.mediaPath);
+                  if (storageVoicePath) {
+                    return (
+                      <View
+                        key={message.id}
+                        style={[styles.messageRow, fromMe && styles.ownMessageRow]}
+                      >
+                        <VoiceMessageBubble
+                          storagePath={storageVoicePath}
+                          durationFallback={message.content}
+                          fromMe={fromMe}
+                          timeLabel={timeLabel}
+                        />
+                      </View>
+                    );
+                  }
                 }
 
                 return (
                   <View key={message.id} style={[styles.messageRow, fromMe && styles.ownMessageRow]}>
                     <View style={[styles.bubble, fromMe ? styles.ownBubble : styles.partnerBubble]}>
-                      <Text style={[styles.messageText, fromMe && styles.ownMessageText]}>{message.content}</Text>
+                      <Text style={[styles.messageText, fromMe && styles.ownMessageText]}>
+                        {message.content}
+                      </Text>
                       <Text style={[styles.messageTime, fromMe && styles.ownMessageTime]}>
-                        {formatMessageTime(message.createdAt)}
+                        {timeLabel}
                       </Text>
                     </View>
                   </View>
@@ -843,81 +1183,220 @@ export default function ChatScreen() {
                       </Text>
                     )}
                     {f.status === 'rejected' && (
-                      <Text style={styles.friendCardBody}>
-                        Arkadaşlık isteği kabul edilmedi.
-                      </Text>
+                      <Text style={styles.friendCardBody}>Arkadaşlık isteği kabul edilmedi.</Text>
                     )}
                   </View>
                 </View>
               );
             })}
 
-            {attachmentReady && (
-              <View style={[styles.messageRow, styles.ownMessageRow]}>
-                <View style={[styles.bubble, styles.ownBubble, styles.photoBubble]}>
-                  <Text style={styles.photoGlyph}>▧</Text>
-                  <Text style={styles.ownMessageText}>Fotoğraf eklendi</Text>
-                  <Text style={styles.ownMessageTime}>şimdi</Text>
-                </View>
-              </View>
-            )}
-            {isRecording && (
+            {uploadingKind && (
               <View style={styles.recordingHint}>
                 <View style={styles.recordingDot} />
-                <Text style={styles.recordingText}>Sesli not kayda hazır · demo</Text>
+                <Text style={styles.recordingText}>
+                  {uploadingKind === 'image'
+                    ? 'Fotoğraf gönderiliyor…'
+                    : 'Sesli mesaj gönderiliyor…'}
+                </Text>
               </View>
             )}
           </ScrollView>
+
           <View
             style={[
               styles.composer,
               { paddingBottom: isKeyboardOpen ? 10 : Math.max(insets.bottom, 10) },
             ]}
           >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Fotoğraf ekle"
-              disabled={isEnded}
-              onPress={() => setAttachmentReady((value) => !value)}
-              style={({ pressed }) => [styles.roundControl, attachmentReady && styles.controlActive, isEnded && styles.exitButtonDisabled, pressed && styles.pressed]}
-            >
-              <Text style={styles.controlIcon}>＋</Text>
-            </Pressable>
-            <View style={[styles.inputWrap, isEnded && styles.inputWrapDisabled]}>
-              <TextInput
-                accessibilityLabel="Mesajın"
-                editable={!isEnded}
-                value={draft}
-                onChangeText={setDraft}
-                onKeyPress={handleInputKeyPress}
-                placeholder={isEnded ? 'Bu sohbet sona erdi' : 'Bir şey söyle...'}
-                placeholderTextColor={AnonColors.taupe}
-                style={styles.input}
-                multiline
-                maxLength={500}
-              />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Mesajı gönder"
-                disabled={isEnded || isSending || !draft.trim()}
-                onPress={() => void sendMessage()}
-                style={({ pressed }) => [styles.sendButton, (!draft.trim() || isEnded || isSending) && styles.sendButtonMuted, pressed && styles.pressed]}
-              >
-                <Text style={styles.sendIcon}>↑</Text>
-              </Pressable>
-            </View>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={isRecording ? 'Ses kaydını durdur' : 'Sesli not kaydet'}
-              disabled={isEnded}
-              onPress={() => setIsRecording((value) => !value)}
-              style={({ pressed }) => [styles.roundControl, isRecording && styles.recordingControl, isEnded && styles.exitButtonDisabled, pressed && styles.pressed]}
-            >
-              <Text style={[styles.controlIcon, isRecording && styles.recordingIcon]}>{isRecording ? '■' : '◉'}</Text>
-            </Pressable>
+            {isRecordingVoice ? (
+              <View style={styles.voiceComposerRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Ses kaydını iptal et"
+                  onPress={() => void cancelVoiceRecording()}
+                  style={({ pressed }) => [styles.voiceCancelBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.voiceCancelText}>İptal</Text>
+                </Pressable>
+
+                <View style={styles.voiceStatusPill}>
+                  <View style={styles.voiceLiveDot} />
+                  <Text style={styles.voiceTimerText}>
+                    Ses kaydediliyor · {formatAudioDuration(recordingSeconds)}
+                  </Text>
+                </View>
+
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Sesli mesajı gönder"
+                  onPress={() => void finishAndSendVoiceRecording()}
+                  style={({ pressed }) => [styles.voiceSendBtn, pressed && styles.pressed]}
+                >
+                  <Text style={styles.sendIcon}>↑</Text>
+                </Pressable>
+              </View>
+            ) : (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Fotoğraf gönder"
+                  disabled={isEnded || isMediaBusy}
+                  onPress={() => {
+                    Keyboard.dismiss();
+                    setShowMediaSheet(true);
+                  }}
+                  style={({ pressed }) => [
+                    styles.roundControl,
+                    (isEnded || isMediaBusy) && styles.exitButtonDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.controlIcon}>＋</Text>
+                </Pressable>
+                <View style={[styles.inputWrap, isEnded && styles.inputWrapDisabled]}>
+                  <TextInput
+                    accessibilityLabel="Mesajın"
+                    editable={!isEnded}
+                    value={draft}
+                    onChangeText={setDraft}
+                    onKeyPress={handleInputKeyPress}
+                    placeholder={isEnded ? 'Bu sohbet sona erdi' : 'Bir şey söyle...'}
+                    placeholderTextColor={AnonColors.taupe}
+                    style={styles.input}
+                    multiline
+                    maxLength={500}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Mesajı gönder"
+                    disabled={isEnded || isSending || isMediaBusy || !draft.trim()}
+                    onPress={() => void sendMessage()}
+                    style={({ pressed }) => [
+                      styles.sendButton,
+                      (!draft.trim() || isEnded || isSending || isMediaBusy) && styles.sendButtonMuted,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.sendIcon}>↑</Text>
+                  </Pressable>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Sesli mesaj kaydet"
+                  disabled={isEnded || isMediaBusy}
+                  onPress={() => void startVoiceRecording()}
+                  style={({ pressed }) => [
+                    styles.roundControl,
+                    (isEnded || isMediaBusy) && styles.exitButtonDisabled,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.controlIcon}>◉</Text>
+                </Pressable>
+              </>
+            )}
           </View>
         </View>
       </SafeAreaView>
+
+      {/* Camera / Gallery Media Picker Modal */}
+      <Modal
+        visible={showMediaSheet}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setShowMediaSheet(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable
+            accessibilityLabel="Kapat"
+            onPress={() => setShowMediaSheet(false)}
+            style={styles.modalDismissLayer}
+          />
+          <View style={styles.mediaSheetCard}>
+            <Text style={styles.confirmEyebrow}>MEDYA GÖNDER</Text>
+            <Text style={styles.confirmTitle}>Fotoğraf paylaş</Text>
+            <Text style={styles.confirmBody}>
+              Kamerayla yeni bir fotoğraf çekebilir veya galerinden bir görsel seçip gönderebilirsin.
+            </Text>
+
+            <View style={styles.mediaSheetOptions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void handlePickMedia('camera')}
+                style={({ pressed }) => [styles.mediaOptionBtn, pressed && styles.pressed]}
+              >
+                <View style={styles.mediaOptionBadge}>
+                  <Text style={styles.mediaOptionGlyph}>◎</Text>
+                </View>
+                <View style={styles.mediaOptionCopy}>
+                  <Text style={styles.mediaOptionTitle}>Kamerayla fotoğraf çek</Text>
+                  <Text style={styles.mediaOptionSubtitle}>Anlık fotoğraf çek ve gönder</Text>
+                </View>
+              </Pressable>
+
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void handlePickMedia('gallery')}
+                style={({ pressed }) => [styles.mediaOptionBtn, pressed && styles.pressed]}
+              >
+                <View style={styles.mediaOptionBadge}>
+                  <Text style={styles.mediaOptionGlyph}>▧</Text>
+                </View>
+                <View style={styles.mediaOptionCopy}>
+                  <Text style={styles.mediaOptionTitle}>Galeriden görsel seç</Text>
+                  <Text style={styles.mediaOptionSubtitle}>Fotoğraf arşivinden bir görsel paylaş</Text>
+                </View>
+              </Pressable>
+            </View>
+
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setShowMediaSheet(false)}
+              style={({ pressed }) => [styles.mediaSheetCancelBtn, pressed && styles.pressed]}
+            >
+              <Text style={styles.confirmCancelText}>Vazgeç</Text>
+            </Pressable>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Full-screen Photo Lightbox Modal */}
+      <Modal
+        visible={Boolean(expandedPhotoUrl)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setExpandedPhotoUrl(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <Pressable
+            accessibilityLabel="Fotoğrafı kapat"
+            onPress={() => setExpandedPhotoUrl(null)}
+            style={styles.modalDismissLayer}
+          />
+          {expandedPhotoUrl && (
+            <View style={styles.photoModalCard}>
+              <View style={styles.modalHeader}>
+                <Text style={styles.modalAuthor}>FOTOĞRAF ÖNİZLEME</Text>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Kapat"
+                  onPress={() => setExpandedPhotoUrl(null)}
+                  style={styles.modalCloseBtn}
+                >
+                  <Text style={styles.modalCloseText}>✕</Text>
+                </Pressable>
+              </View>
+              <View style={styles.photoModalFrame}>
+                <Image
+                  source={{ uri: expandedPhotoUrl }}
+                  style={styles.photoModalImage}
+                  contentFit="contain"
+                />
+              </View>
+            </View>
+          )}
+        </View>
+      </Modal>
 
       {/* Report & Block Modal */}
       <Modal
@@ -1135,7 +1614,9 @@ export default function ChatScreen() {
               <View style={styles.modalHeader}>
                 <View style={styles.modalHeaderCopy}>
                   <Text style={styles.modalAuthor}>
-                    {expandedDrawing.fromMe ? 'SENİN ÇİZİMİN' : `${partnerDisplayName.toLocaleUpperCase('tr-TR')} ÇİZİMİ`}
+                    {expandedDrawing.fromMe
+                      ? 'SENİN ÇİZİMİN'
+                      : `${partnerDisplayName.toLocaleUpperCase('tr-TR')} ÇİZİMİ`}
                   </Text>
                   <Text style={styles.modalPrompt}>{expandedDrawing.drawing.prompt}</Text>
                 </View>
@@ -1162,11 +1643,27 @@ export default function ChatScreen() {
 const styles = StyleSheet.create({
   screen: { flex: 1, backgroundColor: AnonColors.ivory },
   safeArea: { flex: 1, paddingHorizontal: AnonSpacing.md, paddingTop: AnonSpacing.sm },
-  header: { height: 62, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: 1, borderColor: AnonColors.line, paddingHorizontal: AnonSpacing.xs, gap: 8 },
+  header: {
+    height: 62,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderBottomWidth: 1,
+    borderColor: AnonColors.line,
+    paddingHorizontal: AnonSpacing.xs,
+    gap: 8,
+  },
   partnerBlock: { flex: 1, minWidth: 0, flexDirection: 'row', alignItems: 'center', gap: 11 },
   partnerMeta: { flex: 1, minWidth: 0 },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  avatar: { width: 40, height: 40, borderRadius: 20, backgroundColor: AnonColors.stoneSoft, alignItems: 'center', justifyContent: 'center' },
+  avatar: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: AnonColors.stoneSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   avatarText: { color: AnonColors.ink, fontFamily: AnonFont.display, fontSize: 20 },
   partnerName: { color: AnonColors.ink, fontFamily: AnonFont.display, fontSize: 19, lineHeight: 21 },
   onlineRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 2 },
@@ -1176,100 +1673,501 @@ const styles = StyleSheet.create({
   onlineText: { color: AnonColors.success, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '700' },
   awayText: { color: AnonColors.away },
   offlineText: { color: AnonColors.taupe },
-  friendButton: { width: 34, height: 34, borderRadius: 17, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.white, alignItems: 'center', justifyContent: 'center' },
+  friendButton: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   friendButtonAccepted: { backgroundColor: '#E8EFE9', borderColor: '#C5D8C9' },
   friendButtonMuted: { opacity: 0.65 },
-  friendButtonText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 16, fontWeight: '800', lineHeight: 18 },
+  friendButtonText: {
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 16,
+    fontWeight: '800',
+    lineHeight: 18,
+  },
   friendButtonAcceptedText: { color: AnonColors.success, fontSize: 14 },
-  reportHeaderBtn: { minHeight: 34, paddingHorizontal: 11, borderRadius: AnonRadius.pill, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.ivoryDeep, justifyContent: 'center' },
+  reportHeaderBtn: {
+    minHeight: 34,
+    paddingHorizontal: 11,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.ivoryDeep,
+    justifyContent: 'center',
+  },
   reportHeaderText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '800' },
-  exitButton: { minHeight: 34, paddingHorizontal: 13, borderRadius: AnonRadius.pill, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.white, justifyContent: 'center' },
+  exitButton: {
+    minHeight: 34,
+    paddingHorizontal: 13,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    justifyContent: 'center',
+  },
   exitText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '800' },
   exitButtonDisabled: { opacity: 0.55 },
-  anonymousNote: { alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 5, paddingVertical: 8, paddingHorizontal: 12, backgroundColor: AnonColors.ivoryDeep, borderRadius: AnonRadius.pill, marginTop: AnonSpacing.sm },
+  anonymousNote: {
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    backgroundColor: AnonColors.ivoryDeep,
+    borderRadius: AnonRadius.pill,
+    marginTop: AnonSpacing.sm,
+  },
   noteIcon: { color: AnonColors.ink, fontSize: 10 },
   noteText: { color: AnonColors.mutedText, fontFamily: AnonFont.sans, fontSize: 10 },
-  leaveError: { alignSelf: 'center', marginTop: 7, paddingHorizontal: 12, paddingVertical: 7, borderRadius: AnonRadius.pill, backgroundColor: AnonColors.stoneSoft, borderWidth: 1, borderColor: AnonColors.taupeLight },
+  leaveError: {
+    alignSelf: 'center',
+    marginTop: 7,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: AnonRadius.pill,
+    backgroundColor: AnonColors.stoneSoft,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+  },
   leaveErrorText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '700' },
   chatArea: { flex: 1 },
   messages: { paddingVertical: AnonSpacing.md, gap: 10, flexGrow: 1, justifyContent: 'flex-end' },
-  emptyState: { alignItems: 'center', justifyContent: 'center', paddingVertical: AnonSpacing.xl, paddingHorizontal: AnonSpacing.lg, gap: 6 },
+  emptyState: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: AnonSpacing.xl,
+    paddingHorizontal: AnonSpacing.lg,
+    gap: 6,
+  },
   emptyTitle: { color: AnonColors.charcoal, fontFamily: AnonFont.display, fontSize: 20 },
-  emptySubtitle: { color: AnonColors.taupe, fontFamily: AnonFont.sans, fontSize: 13, textAlign: 'center', lineHeight: 19 },
+  emptySubtitle: {
+    color: AnonColors.taupe,
+    fontFamily: AnonFont.sans,
+    fontSize: 13,
+    textAlign: 'center',
+    lineHeight: 19,
+  },
   messageRow: { alignItems: 'flex-start' },
   ownMessageRow: { alignItems: 'flex-end' },
-  bubble: { maxWidth: '82%', paddingHorizontal: 14, paddingTop: 11, paddingBottom: 7, borderRadius: AnonRadius.md },
-  partnerBubble: { backgroundColor: AnonColors.white, borderWidth: 1, borderColor: AnonColors.line, borderBottomLeftRadius: 5 },
+  bubble: {
+    maxWidth: '82%',
+    paddingHorizontal: 14,
+    paddingTop: 11,
+    paddingBottom: 7,
+    borderRadius: AnonRadius.md,
+  },
+  partnerBubble: {
+    backgroundColor: AnonColors.white,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    borderBottomLeftRadius: 5,
+  },
   ownBubble: { backgroundColor: AnonColors.burgundy, borderBottomRightRadius: 5 },
   messageText: { color: AnonColors.charcoal, fontFamily: AnonFont.sans, fontSize: 14, lineHeight: 20 },
   ownMessageText: { color: AnonColors.white },
-  messageTime: { color: AnonColors.taupe, fontFamily: AnonFont.sans, fontSize: 9, marginTop: 4, alignSelf: 'flex-end' },
+  messageTime: {
+    color: AnonColors.taupe,
+    fontFamily: AnonFont.sans,
+    fontSize: 9,
+    marginTop: 4,
+    alignSelf: 'flex-end',
+  },
   ownMessageTime: { color: '#A8A29B' },
   friendCardWrap: { alignItems: 'center', marginVertical: 4 },
-  friendCard: { width: '92%', backgroundColor: AnonColors.white, borderWidth: 1, borderColor: AnonColors.taupeLight, borderRadius: AnonRadius.md, padding: AnonSpacing.md, gap: 10 },
-  friendCardEyebrow: { color: AnonColors.taupe, fontFamily: AnonFont.sans, fontSize: 10, fontWeight: '800', letterSpacing: 1.3 },
+  friendCard: {
+    width: '92%',
+    backgroundColor: AnonColors.white,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    borderRadius: AnonRadius.md,
+    padding: AnonSpacing.md,
+    gap: 10,
+  },
+  friendCardEyebrow: {
+    color: AnonColors.taupe,
+    fontFamily: AnonFont.sans,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.3,
+  },
   friendCardBody: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 13, lineHeight: 19 },
   friendCardActions: { flexDirection: 'row', gap: 10, marginTop: 2 },
-  friendAcceptBtn: { flex: 1, minHeight: 38, borderRadius: AnonRadius.pill, backgroundColor: AnonColors.ink, alignItems: 'center', justifyContent: 'center' },
+  friendAcceptBtn: {
+    flex: 1,
+    minHeight: 38,
+    borderRadius: AnonRadius.pill,
+    backgroundColor: AnonColors.ink,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   friendAcceptText: { color: AnonColors.white, fontFamily: AnonFont.sans, fontSize: 13, fontWeight: '700' },
-  friendRejectBtn: { flex: 1, minHeight: 38, borderRadius: AnonRadius.pill, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.ivory, alignItems: 'center', justifyContent: 'center' },
+  friendRejectBtn: {
+    flex: 1,
+    minHeight: 38,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.ivory,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   friendRejectText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 13, fontWeight: '700' },
-  photoBubble: { minWidth: 142, gap: 4 },
-  photoGlyph: { color: '#D6CFC7', fontSize: 20 },
-  recordingHint: { alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: AnonColors.stoneSoft, borderRadius: AnonRadius.pill, paddingHorizontal: 12, paddingVertical: 7, marginTop: AnonSpacing.sm },
+  recordingHint: {
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: AnonColors.stoneSoft,
+    borderRadius: AnonRadius.pill,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    marginTop: AnonSpacing.sm,
+  },
   recordingDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: AnonColors.ink },
   recordingText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 11, fontWeight: '700' },
-  composer: { flexDirection: 'row', alignItems: 'flex-end', gap: 8, borderTopWidth: 1, borderColor: AnonColors.line, paddingTop: 10, paddingBottom: 10 },
-  roundControl: { width: 39, height: 39, borderRadius: 20, borderWidth: 1, borderColor: AnonColors.taupeLight, alignItems: 'center', justifyContent: 'center', backgroundColor: AnonColors.white },
-  controlActive: { backgroundColor: AnonColors.stoneSoft, borderColor: AnonColors.ink },
-  recordingControl: { backgroundColor: AnonColors.burgundy, borderColor: AnonColors.burgundy },
+  composer: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 8,
+    borderTopWidth: 1,
+    borderColor: AnonColors.line,
+    paddingTop: 10,
+    paddingBottom: 10,
+  },
+  roundControl: {
+    width: 39,
+    height: 39,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: AnonColors.white,
+  },
   controlIcon: { color: AnonColors.burgundy, fontSize: 20, lineHeight: 22 },
-  recordingIcon: { color: AnonColors.white },
-  inputWrap: { flex: 1, minHeight: 42, maxHeight: 96, flexDirection: 'row', alignItems: 'flex-end', borderWidth: 1, borderColor: AnonColors.taupeLight, borderRadius: 22, backgroundColor: AnonColors.white, paddingLeft: 14, paddingRight: 4 },
+  inputWrap: {
+    flex: 1,
+    minHeight: 42,
+    maxHeight: 96,
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    borderRadius: 22,
+    backgroundColor: AnonColors.white,
+    paddingLeft: 14,
+    paddingRight: 4,
+  },
   inputWrapDisabled: { backgroundColor: '#F1ECE5' },
-  input: { flex: 1, color: AnonColors.charcoal, fontFamily: AnonFont.sans, fontSize: 14, lineHeight: 19, paddingVertical: 10, maxHeight: 82 },
-  sendButton: { width: 34, height: 34, marginBottom: 3, borderRadius: 17, backgroundColor: AnonColors.burgundy, alignItems: 'center', justifyContent: 'center' },
+  input: {
+    flex: 1,
+    color: AnonColors.charcoal,
+    fontFamily: AnonFont.sans,
+    fontSize: 14,
+    lineHeight: 19,
+    paddingVertical: 10,
+    maxHeight: 82,
+  },
+  sendButton: {
+    width: 34,
+    height: 34,
+    marginBottom: 3,
+    borderRadius: 17,
+    backgroundColor: AnonColors.burgundy,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   sendButtonMuted: { backgroundColor: '#C6B8AE' },
   sendIcon: { color: AnonColors.white, fontSize: 20, lineHeight: 21, fontWeight: '700' },
+  voiceComposerRow: {
+    flex: 1,
+    minHeight: 42,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  voiceCancelBtn: {
+    minHeight: 39,
+    paddingHorizontal: 14,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  voiceCancelText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700' },
+  voiceStatusPill: {
+    flex: 1,
+    minHeight: 39,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    paddingHorizontal: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  voiceLiveDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#B5403A' },
+  voiceTimerText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 13, fontWeight: '700' },
+  voiceSendBtn: {
+    width: 39,
+    height: 39,
+    borderRadius: 20,
+    backgroundColor: AnonColors.ink,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mediaSheetCard: {
+    width: '100%',
+    maxWidth: 380,
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.lg,
+    gap: 12,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 1,
+  },
+  mediaSheetOptions: { gap: 9, marginTop: 2 },
+  mediaOptionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 13,
+    borderRadius: AnonRadius.md,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+  },
+  mediaOptionBadge: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: AnonColors.stoneSoft,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mediaOptionGlyph: { color: AnonColors.ink, fontSize: 18, fontWeight: '700' },
+  mediaOptionCopy: { flex: 1, gap: 2 },
+  mediaOptionTitle: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 14, fontWeight: '700' },
+  mediaOptionSubtitle: { color: AnonColors.mutedText, fontFamily: AnonFont.sans, fontSize: 12 },
+  mediaSheetCancelBtn: {
+    minHeight: 44,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
+  },
+  photoModalCard: {
+    width: '100%',
+    maxWidth: 440,
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.md,
+    gap: AnonSpacing.sm,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 1,
+  },
+  photoModalFrame: {
+    width: '100%',
+    height: 420,
+    borderRadius: AnonRadius.md,
+    overflow: 'hidden',
+    backgroundColor: AnonColors.ink,
+  },
+  photoModalImage: { width: '100%', height: '100%' },
   drawingBubble: { width: 236, padding: 10, borderRadius: AnonRadius.md, gap: 7 },
-  drawingPromptCaption: { color: AnonColors.charcoal, fontFamily: AnonFont.display, fontSize: 12, lineHeight: 16 },
+  drawingPromptCaption: {
+    color: AnonColors.charcoal,
+    fontFamily: AnonFont.display,
+    fontSize: 12,
+    lineHeight: 16,
+  },
   ownDrawingCaption: { color: AnonColors.white },
-  drawingThumbWrap: { width: '100%', maxHeight: 340, borderRadius: AnonRadius.sm, overflow: 'hidden', borderWidth: 1, borderColor: 'rgba(38, 35, 38, 0.1)' },
+  drawingThumbWrap: {
+    width: '100%',
+    maxHeight: 340,
+    borderRadius: AnonRadius.sm,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: 'rgba(38, 35, 38, 0.1)',
+  },
   drawingFooterRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   drawingTapHint: { color: AnonColors.taupe, fontFamily: AnonFont.sans, fontSize: 10, fontWeight: '600' },
-  modalBackdrop: { flex: 1, backgroundColor: 'rgba(26, 22, 24, 0.72)', alignItems: 'center', justifyContent: 'center', padding: AnonSpacing.lg },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(26, 22, 24, 0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: AnonSpacing.lg,
+  },
   modalDismissLayer: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0 },
-  modalCard: { width: '100%', maxWidth: 420, backgroundColor: AnonColors.ivory, borderRadius: AnonRadius.lg, padding: AnonSpacing.md, gap: AnonSpacing.md, borderWidth: 1, borderColor: AnonColors.line, zIndex: 1 },
-  modalHeader: { flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', gap: 10 },
+  modalCard: {
+    width: '100%',
+    maxWidth: 420,
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.md,
+    gap: AnonSpacing.md,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 1,
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
   modalHeaderCopy: { flex: 1, gap: 3 },
-  modalAuthor: { color: AnonColors.burgundy, fontFamily: AnonFont.sans, fontSize: 10, fontWeight: '800', letterSpacing: 1.4 },
+  modalAuthor: {
+    color: AnonColors.burgundy,
+    fontFamily: AnonFont.sans,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.4,
+  },
   modalPrompt: { color: AnonColors.charcoal, fontFamily: AnonFont.display, fontSize: 17, lineHeight: 22 },
-  modalCloseBtn: { width: 32, height: 32, borderRadius: 16, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.white, alignItems: 'center', justifyContent: 'center' },
+  modalCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   modalCloseText: { color: AnonColors.charcoal, fontSize: 14, fontWeight: '700' },
-  modalCanvasWrap: { width: '100%', maxHeight: 480, borderRadius: AnonRadius.md, overflow: 'hidden', borderWidth: 1, borderColor: AnonColors.line },
-  confirmCard: { width: '100%', maxWidth: 360, backgroundColor: AnonColors.ivory, borderRadius: AnonRadius.lg, padding: AnonSpacing.lg, gap: 10, borderWidth: 1, borderColor: AnonColors.line, zIndex: 1 },
-  confirmEyebrow: { color: AnonColors.taupe, fontFamily: AnonFont.sans, fontSize: 10, fontWeight: '800', letterSpacing: 1.5 },
+  modalCanvasWrap: {
+    width: '100%',
+    maxHeight: 480,
+    borderRadius: AnonRadius.md,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+  },
+  confirmCard: {
+    width: '100%',
+    maxWidth: 360,
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.lg,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 1,
+  },
+  confirmEyebrow: {
+    color: AnonColors.taupe,
+    fontFamily: AnonFont.sans,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.5,
+  },
   confirmTitle: { color: AnonColors.ink, fontFamily: AnonFont.display, fontSize: 22, lineHeight: 28 },
   confirmBody: { color: AnonColors.mutedText, fontFamily: AnonFont.sans, fontSize: 13, lineHeight: 19 },
   confirmActions: { flexDirection: 'row', gap: 10, marginTop: 6 },
-  confirmCancelBtn: { flex: 1, minHeight: 44, borderRadius: AnonRadius.pill, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.white, alignItems: 'center', justifyContent: 'center' },
+  confirmCancelBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   confirmCancelText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 13, fontWeight: '700' },
-  confirmLeaveBtn: { flex: 1, minHeight: 44, borderRadius: AnonRadius.pill, backgroundColor: AnonColors.ink, alignItems: 'center', justifyContent: 'center' },
+  confirmLeaveBtn: {
+    flex: 1,
+    minHeight: 44,
+    borderRadius: AnonRadius.pill,
+    backgroundColor: AnonColors.ink,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   confirmLeaveText: { color: AnonColors.white, fontFamily: AnonFont.sans, fontSize: 13, fontWeight: '700' },
-  reportModalCard: { width: '100%', maxWidth: 400, maxHeight: '86%', backgroundColor: AnonColors.ivory, borderRadius: AnonRadius.lg, padding: AnonSpacing.lg, gap: 10, borderWidth: 1, borderColor: AnonColors.line, zIndex: 1 },
+  reportModalCard: {
+    width: '100%',
+    maxWidth: 400,
+    maxHeight: '86%',
+    backgroundColor: AnonColors.ivory,
+    borderRadius: AnonRadius.lg,
+    padding: AnonSpacing.lg,
+    gap: 10,
+    borderWidth: 1,
+    borderColor: AnonColors.line,
+    zIndex: 1,
+  },
   reportModalBody: { gap: 10, paddingBottom: 4 },
-  reportFieldLabel: { color: AnonColors.taupe, fontFamily: AnonFont.sans, fontSize: 10, fontWeight: '800', letterSpacing: 1.3, marginTop: 4 },
+  reportFieldLabel: {
+    color: AnonColors.taupe,
+    fontFamily: AnonFont.sans,
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 1.3,
+    marginTop: 4,
+  },
   reportChipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 7 },
-  reportChip: { paddingHorizontal: 11, paddingVertical: 7, borderRadius: AnonRadius.pill, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.white },
+  reportChip: {
+    paddingHorizontal: 11,
+    paddingVertical: 7,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+  },
   reportChipActive: { backgroundColor: AnonColors.ink, borderColor: AnonColors.ink },
   reportChipText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700' },
   reportChipTextActive: { color: AnonColors.white },
-  reportInput: { minHeight: 78, borderRadius: AnonRadius.sm, borderWidth: 1, borderColor: AnonColors.taupeLight, backgroundColor: AnonColors.white, paddingHorizontal: 12, paddingVertical: 9, color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 13, lineHeight: 18, textAlignVertical: 'top' },
+  reportInput: {
+    minHeight: 78,
+    borderRadius: AnonRadius.sm,
+    borderWidth: 1,
+    borderColor: AnonColors.taupeLight,
+    backgroundColor: AnonColors.white,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    color: AnonColors.ink,
+    fontFamily: AnonFont.sans,
+    fontSize: 13,
+    lineHeight: 18,
+    textAlignVertical: 'top',
+  },
   reportErrorText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700' },
-  reportSuccessText: { color: AnonColors.success, fontFamily: AnonFont.sans, fontSize: 12, fontWeight: '700', lineHeight: 18 },
+  reportSuccessText: {
+    color: AnonColors.success,
+    fontFamily: AnonFont.sans,
+    fontSize: 12,
+    fontWeight: '700',
+    lineHeight: 18,
+  },
   reportSubmitBtn: { flex: 0, minHeight: 46, marginTop: 4 },
   reportDivider: { height: 1, backgroundColor: AnonColors.line, marginVertical: 4 },
-  blockActionBtn: { minHeight: 44, borderRadius: AnonRadius.pill, borderWidth: 1, borderColor: AnonColors.ink, backgroundColor: AnonColors.white, alignItems: 'center', justifyContent: 'center' },
+  blockActionBtn: {
+    minHeight: 44,
+    borderRadius: AnonRadius.pill,
+    borderWidth: 1,
+    borderColor: AnonColors.ink,
+    backgroundColor: AnonColors.white,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   blockActionText: { color: AnonColors.ink, fontFamily: AnonFont.sans, fontSize: 13, fontWeight: '800' },
   pressed: { opacity: 0.74 },
 });

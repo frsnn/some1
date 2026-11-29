@@ -1,6 +1,6 @@
 import { router, useFocusEffect } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -54,6 +54,25 @@ export default function SettingsScreen() {
   const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [reportFeedback, setReportFeedback] = useState<string | null>(null);
   const [reportError, setReportError] = useState<string | null>(null);
+
+  const secretTapCountRef = useRef(0);
+  const secretLastTapMsRef = useRef(0);
+
+  const handleIdentityAvatarTap = () => {
+    const now = Date.now();
+    if (now - secretLastTapMsRef.current > 650) {
+      secretTapCountRef.current = 1;
+    } else {
+      secretTapCountRef.current += 1;
+    }
+    secretLastTapMsRef.current = now;
+
+    if (secretTapCountRef.current >= 7) {
+      secretTapCountRef.current = 0;
+      secretLastTapMsRef.current = 0;
+      router.push('/admin');
+    }
+  };
 
   useFocusEffect(
     useCallback(() => {
@@ -132,11 +151,11 @@ export default function SettingsScreen() {
 
           <Text style={styles.sectionLabel}>ANONİM KİMLİK</Text>
           <View style={styles.identityCard}>
-            <View style={styles.identityAvatar}>
+            <Pressable onPress={handleIdentityAvatarTap} style={styles.identityAvatar}>
               <Text style={styles.identityAvatarText}>
                 {profile?.nickname.charAt(0).toLocaleUpperCase('tr-TR') ?? 'S'}
               </Text>
-            </View>
+            </Pressable>
             <View style={styles.identityCopy}>
               <Text style={styles.identityName}>{profile?.nickname ?? 'some104829'}</Text>
               <Text style={styles.identityHint}>Otomatik oluşturuldu · kalıcı anonim kimliğin</Text>

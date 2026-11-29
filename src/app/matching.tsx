@@ -1,4 +1,5 @@
-import { router } from 'expo-router';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { router, useFocusEffect } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Animated, AppState, Platform, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -10,17 +11,24 @@ import { AnonColors, AnonFont, AnonRadius, AnonSpacing } from '@/constants/anon-
 import {
   cancelRandomMatch,
   getCurrentRandomMatch,
-  getOwnMatchQueueStatus,
+  getOwnMatchQueueSnapshot,
   joinRandomMatch,
   subscribeToMatchQueue,
 } from '@/lib/matching';
 import { presentSocialNotificationImmediate } from '@/lib/notifications';
 import { supabase } from '@/lib/supabase';
+import { reportClientError } from '@/lib/telemetry';
 import { useAuth } from '@/providers/auth-provider';
 import { useSettings } from '@/providers/settings-provider';
 
+const QUEUE_WINDOW_MS = 15 * 60 * 1000;
+
 type MatchPhase = 'joining' | 'waiting' | 'matched' | 'cancelling' | 'error';
 type ActiveMatch = { conversationId: string; partnerId: string; partnerName: string };
+
+function getSearchStorageKey(userId: string): string {
+  return `some1:matching_started_at:${userId}`;
+}
 
 function isAppForeground(): boolean {
   if (Platform.OS === 'web') {
@@ -29,9 +37,21 @@ function isAppForeground(): boolean {
   return AppState.currentState === 'active';
 }
 
+function isAppStrictlyBackground(): boolean {
+  if (Platform.OS === 'web') {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  }
+  return AppState.currentState === 'background';
+}
+
 function getErrorText(error: unknown) {
   if (error instanceof Error) return error.message;
-  if (typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string') {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'message' in error &&
+    typeof error.message === 'string'
+  ) {
     return error.message;
   }
   return '';
@@ -72,6 +92,7 @@ export default function MatchingScreen() {
   const notifiedMatchRef = useRef(false);
   const navigatedToIntroRef = useRef(false);
   const searchStartedAtRef = useRef<number | null>(null);
+  const resumeSuppressUntilRef = useRef<number>(0);
 
   useEffect(() => {
     matchNotificationsRef.current = settings.matchNotifications;
@@ -79,10 +100,29 @@ export default function MatchingScreen() {
 
   useEffect(() => {
     isMountedRef.current = true;
+    resumeSuppressUntilRef.current = Date.now() + 2000;
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        resumeSuppressUntilRef.current = Date.now() + 2500;
+      }
+    });
     return () => {
       isMountedRef.current = false;
+      sub.remove();
     };
   }, []);
+
+  const syncElapsedNow = useCallback(() => {
+    if (searchStartedAtRef.current === null) return;
+    const nextSecs = Math.max(0, Math.floor((Date.now() - searchStartedAtRef.current) / 1000));
+    setElapsedSeconds(nextSecs);
+  }, []);
+
+  const clearPersistedSearchStart = useCallback(async () => {
+    searchStartedAtRef.current = null;
+    if (!userId) return;
+    await AsyncStorage.removeItem(getSearchStorageKey(userId)).catch(() => undefined);
+  }, [userId]);
 
   const enterDrawIntro = useCallback((match: ActiveMatch) => {
     if (navigatedToIntroRef.current || !isMountedRef.current) return;
@@ -98,9 +138,15 @@ export default function MatchingScreen() {
   }, []);
 
   const notifyMatchIfBackgrounded = useCallback((conversationId?: string) => {
-    if (!isAppForeground() && matchNotificationsRef.current && !notifiedMatchRef.current) {
+    if (
+      isAppStrictlyBackground() &&
+      Date.now() >= resumeSuppressUntilRef.current &&
+      matchNotificationsRef.current &&
+      !notifiedMatchRef.current
+    ) {
       notifiedMatchRef.current = true;
       presentSocialNotificationImmediate({
+        identifier: conversationId ? `match:${conversationId}` : 'match:active',
         title: 'some1 · Eşleşme Bulundu',
         body: 'Bir some1 bulundu. Ortak tanışma sorusu seni bekliyor.',
         data: { type: 'match_found', conversationId },
@@ -113,6 +159,7 @@ export default function MatchingScreen() {
     if (!match || !isMountedRef.current) return null;
 
     notifyMatchIfBackgrounded(match.conversationId);
+    void clearPersistedSearchStart();
 
     const { data, error } = await supabase
       .from('profiles')
@@ -130,7 +177,7 @@ export default function MatchingScreen() {
     setActiveMatch(active);
     setPhase('matched');
     return active;
-  }, [notifyMatchIfBackgrounded]);
+  }, [clearPersistedSearchStart, notifyMatchIfBackgrounded]);
 
   // Automatically advance into synchronized /draw-intro as soon as matched AND foregrounded
   useEffect(() => {
@@ -142,7 +189,7 @@ export default function MatchingScreen() {
       if (advanceTimer) clearTimeout(advanceTimer);
       advanceTimer = setTimeout(() => {
         enterDrawIntro(activeMatch);
-      }, 600);
+      }, 500);
     };
 
     scheduleIfForeground();
@@ -170,50 +217,112 @@ export default function MatchingScreen() {
     };
   }, [activeMatch, enterDrawIntro, phase]);
 
-  const beginMatching = useCallback(async () => {
-    hasJoinedRef.current = false;
-    notifiedMatchRef.current = false;
-    navigatedToIntroRef.current = false;
-    searchStartedAtRef.current = Date.now();
-    setPhase('joining');
-    setElapsedSeconds(0);
-    setErrorMessage(null);
-    try {
-      let result;
-      try {
-        result = await joinRandomMatch([]);
-      } catch (firstError) {
-        if (!getErrorText(firstError).toLowerCase().includes('matchmaking request conflicted')) {
-          throw firstError;
+  const beginMatching = useCallback(
+    async (options?: { forceResetTimer?: boolean }) => {
+      if (!userId) return;
+      hasJoinedRef.current = false;
+      notifiedMatchRef.current = false;
+      navigatedToIntroRef.current = false;
+      setPhase('joining');
+      setErrorMessage(null);
+
+      const storageKey = getSearchStorageKey(userId);
+      const now = Date.now();
+      let initialStartMs = now;
+
+      if (!options?.forceResetTimer) {
+        try {
+          const [storedRaw, existingSnap] = await Promise.all([
+            AsyncStorage.getItem(storageKey),
+            getOwnMatchQueueSnapshot().catch(() => null),
+          ]);
+          const storedMs = storedRaw ? Number(storedRaw) : Number.NaN;
+          if (
+            existingSnap?.status === 'waiting' &&
+            !Number.isNaN(storedMs) &&
+            storedMs > 0 &&
+            now - storedMs < QUEUE_WINDOW_MS
+          ) {
+            initialStartMs = storedMs;
+          } else if (existingSnap?.status === 'waiting' && existingSnap.queuedAt) {
+            const serverQueuedMs = new Date(existingSnap.queuedAt).getTime();
+            if (
+              !Number.isNaN(serverQueuedMs) &&
+              now - serverQueuedMs >= 0 &&
+              now - serverQueuedMs < QUEUE_WINDOW_MS
+            ) {
+              initialStartMs = serverQueuedMs;
+            }
+          }
+        } catch {
+          // Proceed with wall-clock Date.now()
         }
-        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+
+      searchStartedAtRef.current = initialStartMs;
+      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - initialStartMs) / 1000)));
+      await AsyncStorage.setItem(storageKey, String(initialStartMs)).catch(() => undefined);
+
+      try {
+        // If already waiting in queue from before an activity recreate, don't overwrite queued_at unnecessarily
+        const preSnap = !options?.forceResetTimer
+          ? await getOwnMatchQueueSnapshot().catch(() => null)
+          : null;
+
+        if (preSnap?.status === 'matched') {
+          hasJoinedRef.current = true;
+          if (await resolveCurrentMatch()) return;
+        }
+
+        let result;
+        try {
+          result = await joinRandomMatch([]);
+        } catch (firstError) {
+          if (!getErrorText(firstError).toLowerCase().includes('matchmaking request conflicted')) {
+            throw firstError;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          if (!isMountedRef.current) return;
+          result = await joinRandomMatch([]);
+        }
         if (!isMountedRef.current) return;
-        result = await joinRandomMatch([]);
+        hasJoinedRef.current = true;
+        if (result.queue_status === 'matched') {
+          if (!(await resolveCurrentMatch())) throw new Error('MATCH_NOT_AVAILABLE');
+          return;
+        }
+        setPhase('waiting');
+        syncElapsedNow();
+      } catch (error) {
+        if (!isMountedRef.current) return;
+        hasJoinedRef.current = true;
+        void clearPersistedSearchStart();
+        reportClientError({
+          category: 'matchmaking',
+          operation: 'beginMatching',
+          error,
+        });
+        setErrorMessage(getMatchErrorMessage(error));
+        setPhase('error');
       }
-      if (!isMountedRef.current) return;
-      hasJoinedRef.current = true;
-      if (result.queue_status === 'matched') {
-        if (!(await resolveCurrentMatch())) throw new Error('MATCH_NOT_AVAILABLE');
-        return;
-      }
-      setPhase('waiting');
-    } catch (error) {
-      if (!isMountedRef.current) return;
-      hasJoinedRef.current = true;
-      setErrorMessage(getMatchErrorMessage(error));
-      setPhase('error');
-    }
-  }, [resolveCurrentMatch]);
+    },
+    [clearPersistedSearchStart, resolveCurrentMatch, syncElapsedNow, userId],
+  );
 
   const reconcile = useCallback(async () => {
     if (!hasJoinedRef.current || !isMountedRef.current) return;
+    syncElapsedNow();
     const active = await resolveCurrentMatch();
     if (active || !isMountedRef.current) return;
-    const queueStatus = await getOwnMatchQueueStatus();
+    const snap = await getOwnMatchQueueSnapshot();
     if (!isMountedRef.current) return;
-    if (queueStatus === 'cancelled') setPhase('cancelled');
-    else if (queueStatus === 'waiting') setPhase('waiting');
-  }, [resolveCurrentMatch]);
+    if (snap?.status === 'cancelled') {
+      void clearPersistedSearchStart();
+      setPhase('cancelled');
+    } else if (snap?.status === 'waiting') {
+      setPhase('waiting');
+    }
+  }, [clearPersistedSearchStart, resolveCurrentMatch, syncElapsedNow]);
 
   useEffect(() => {
     if (isAuthLoading || !userId) return;
@@ -230,7 +339,10 @@ export default function MatchingScreen() {
             }
           });
         }
-        if (status === 'cancelled' && hasJoinedRef.current) setPhase('cancelled');
+        if (status === 'cancelled' && hasJoinedRef.current) {
+          void clearPersistedSearchStart();
+          setPhase('cancelled');
+        }
       },
       (status) => {
         if (status === 'SUBSCRIBED') {
@@ -247,6 +359,7 @@ export default function MatchingScreen() {
       void beginMatching();
     }, 0);
     const appState = AppState.addEventListener('change', (nextState) => {
+      syncElapsedNow();
       if (nextState === 'active') {
         void reconcile().catch((error) => {
           if (isMountedRef.current) {
@@ -261,29 +374,40 @@ export default function MatchingScreen() {
       appState.remove();
       unsubscribe();
     };
-  }, [beginMatching, isAuthLoading, notifyMatchIfBackgrounded, reconcile, resolveCurrentMatch, userId]);
+  }, [
+    beginMatching,
+    clearPersistedSearchStart,
+    isAuthLoading,
+    notifyMatchIfBackgrounded,
+    reconcile,
+    resolveCurrentMatch,
+    syncElapsedNow,
+    userId,
+  ]);
 
-  // Wall-clock-driven search timer so minimizing the app never pauses elapsed time
+  // Wall-clock-driven search timer + periodic queue reconciliation so minimizing never pauses search or timer
   useEffect(() => {
     if (phase !== 'waiting' && phase !== 'joining') return;
     if (searchStartedAtRef.current === null) {
       searchStartedAtRef.current = Date.now();
     }
 
-    const syncElapsed = () => {
-      if (searchStartedAtRef.current === null) return;
-      setElapsedSeconds(Math.max(0, Math.floor((Date.now() - searchStartedAtRef.current) / 1000)));
-    };
+    syncElapsedNow();
+    const ticker = setInterval(syncElapsedNow, 250);
+    const reconcileTimer =
+      phase === 'waiting'
+        ? setInterval(() => {
+            if (isAppForeground()) {
+              void reconcile().catch(() => undefined);
+            }
+          }, 4000)
+        : null;
 
-    syncElapsed();
-    const ticker = setInterval(syncElapsed, 500);
-    const appSub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active') syncElapsed();
+    const appSub = AppState.addEventListener('change', () => {
+      syncElapsedNow();
     });
     const onVisibility = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        syncElapsed();
-      }
+      syncElapsedNow();
     };
     if (Platform.OS === 'web' && typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibility);
@@ -291,12 +415,19 @@ export default function MatchingScreen() {
 
     return () => {
       clearInterval(ticker);
+      if (reconcileTimer) clearInterval(reconcileTimer);
       appSub.remove();
       if (Platform.OS === 'web' && typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibility);
       }
     };
-  }, [phase]);
+  }, [phase, reconcile, syncElapsedNow]);
+
+  useFocusEffect(
+    useCallback(() => {
+      syncElapsedNow();
+    }, [syncElapsedNow]),
+  );
 
   useEffect(() => {
     if (phase !== 'joining' && phase !== 'waiting') return;
@@ -315,8 +446,10 @@ export default function MatchingScreen() {
     try {
       const status = await cancelRandomMatch();
       if (!isMountedRef.current) return;
-      if (status === 'cancelled') router.replace('/discover');
-      else if (status === 'matched') {
+      if (status === 'cancelled') {
+        await clearPersistedSearchStart();
+        router.replace('/discover');
+      } else if (status === 'matched') {
         if (!(await resolveCurrentMatch())) throw new Error('MATCH_NOT_AVAILABLE');
       } else {
         setPhase('error');
@@ -350,13 +483,11 @@ export default function MatchingScreen() {
 
   const badgeText = isMatched
     ? 'ortak soruya geçiliyor'
-    : phase === 'waiting'
+    : isSearching
       ? `some1 aranıyor · ${elapsed}`
       : phase === 'cancelling'
         ? 'arama durduruluyor'
-        : phase === 'error'
-          ? 'yeniden deneme gerekli'
-          : 'some1 aranıyor';
+        : 'yeniden deneme gerekli';
 
   return (
     <View style={styles.screen}>
@@ -369,9 +500,14 @@ export default function MatchingScreen() {
           </Text>
         </View>
         <View style={styles.content}>
-          <View style={styles.visual} accessibilityLabel={isMatched ? 'some1 bulundu' : 'some1 aranıyor'}>
+          <View
+            style={styles.visual}
+            accessibilityLabel={isMatched ? 'some1 bulundu' : 'some1 aranıyor'}
+          >
             {isSearching && (
-              <Animated.View style={[styles.ring, { opacity: ringOpacity, transform: [{ scale: ringScale }] }]} />
+              <Animated.View
+                style={[styles.ring, { opacity: ringOpacity, transform: [{ scale: ringScale }] }]}
+              />
             )}
             <View style={[styles.avatar, isMatched && styles.avatarFound]}>
               <Text style={[styles.avatarGlyph, isMatched && { color: AnonColors.white }]}>
@@ -393,7 +529,10 @@ export default function MatchingScreen() {
               onPress={() => enterDrawIntro(activeMatch)}
             />
           ) : phase === 'error' || phase === 'cancelled' ? (
-            <PrimaryButton label="Tekrar dene" onPress={() => void beginMatching()} />
+            <PrimaryButton
+              label="Tekrar dene"
+              onPress={() => void beginMatching({ forceResetTimer: true })}
+            />
           ) : (
             <Pressable
               accessibilityRole="button"
@@ -411,7 +550,7 @@ export default function MatchingScreen() {
           <Text style={styles.note}>
             {isMatched
               ? 'Soru ve çizim süresi ikinize de aynı anda açılacak.'
-              : 'İstediğin an aramayı durdurabilirsin.'}
+              : 'Uygulamayı alta alsan bile arama ve sayaç arka planda devam eder.'}
           </Text>
         </View>
       </SafeAreaView>

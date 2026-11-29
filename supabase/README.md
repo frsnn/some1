@@ -30,6 +30,7 @@ Apply migrations in chronological order:
 11. `migrations/20261128060000_phase_10_settings_safety_and_push.sql` — adds persistent `public.user_settings`, `public.push_tokens` + `pg_net` Expo Push triggers (`nudges`, `chat_invites`, `matches`), and `SECURITY DEFINER` moderation RPCs (`block_user`, `unblock_user`, `list_blocked_users`, `submit_user_report`, `list_recent_contacts`).
 12. `migrations/20261128070000_phase_11_synchronized_draw_intro.sql` — adds `user_one_intro_at`, `user_two_intro_at`, and `intro_started_at` on `public.matches` plus `sync_match_intro` RPC so both matched users reveal the icebreaker prompt, count down 45s, and enter chat simultaneously.
 13. `migrations/20261128080000_phase_12_chat_media_voice_and_message_push.sql` — provisions the private `chat-media` Supabase Storage bucket with conversation-member RLS policies for photos and voice messages, plus `on_message_push_notify` trigger on `public.messages`.
+14. `migrations/20261129000000_phase_13_admin_telemetry_and_push_fixes.sql` — adds `public.system_error_logs` (`log_client_error`), `public.push_dispatch_logs` linked to `net._http_response`, `register_push_token` device deduplication, `on_friendship_push_notify` trigger, and server-authenticated hidden Admin Console RPCs (`admin_login`, `admin_get_overview`, `admin_update_report`, `admin_resolve_error_log`, `admin_send_test_push`, `admin_change_passcode`).
 
 ## Constraints and indexes
 

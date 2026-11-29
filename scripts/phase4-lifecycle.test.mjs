@@ -11,6 +11,7 @@ const phase9Sql = readFileSync(new URL('../supabase/migrations/20261128050000_ph
 const phase10Sql = readFileSync(new URL('../supabase/migrations/20261128060000_phase_10_settings_safety_and_push.sql', import.meta.url), 'utf8');
 const phase11Sql = readFileSync(new URL('../supabase/migrations/20261128070000_phase_11_synchronized_draw_intro.sql', import.meta.url), 'utf8');
 const phase12Sql = readFileSync(new URL('../supabase/migrations/20261128080000_phase_12_chat_media_voice_and_message_push.sql', import.meta.url), 'utf8');
+const phase13Sql = readFileSync(new URL('../supabase/migrations/20261129000000_phase_13_admin_telemetry_and_push_fixes.sql', import.meta.url), 'utf8');
 const drawingsTs = readFileSync(new URL('../src/lib/drawings.ts', import.meta.url), 'utf8');
 
 test('matchmaking contract protects lifecycle and pairing invariants', () => {
@@ -92,4 +93,17 @@ test('phase 12 provisions private chat-media bucket, member RLS, and message pus
   assert.match(phase12Sql, /create policy chat_media_select_members on storage\.objects/);
   assert.match(phase12Sql, /create policy chat_media_insert_sender on storage\.objects/);
   assert.match(phase12Sql, /create or replace function public\.on_message_push_notify/);
+});
+
+test('phase 13 adds telemetry, push diagnostics, friendship push trigger, and server-authenticated admin RPCs', () => {
+  assert.match(phase13Sql, /create table if not exists public\.system_error_logs/);
+  assert.match(phase13Sql, /create or replace function public\.log_client_error/);
+  assert.match(phase13Sql, /create or replace function public\.register_push_token/);
+  assert.match(phase13Sql, /create or replace function public\.on_friendship_push_notify/);
+  assert.match(phase13Sql, /create table if not exists public\.admin_config/);
+  assert.match(phase13Sql, /create table if not exists public\.admin_sessions/);
+  assert.match(phase13Sql, /create or replace function public\.verify_admin_session/);
+  assert.match(phase13Sql, /revoke all on function public\.verify_admin_session\(text\) from public, anon, authenticated;/);
+  assert.match(phase13Sql, /create or replace function public\.admin_login/);
+  assert.match(phase13Sql, /create or replace function public\.admin_get_overview/);
 });

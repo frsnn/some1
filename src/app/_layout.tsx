@@ -25,6 +25,7 @@ export default function RootLayout() {
                   <Stack.Screen name="friends" />
                   <Stack.Screen name="settings" />
                   <Stack.Screen name="blocked-users" />
+                  <Stack.Screen name="admin" />
                 </Stack>
               </PresenceProvider>
             </SettingsProvider>

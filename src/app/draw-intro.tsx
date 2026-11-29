@@ -44,13 +44,6 @@ const TOOLS: { id: CanvasTool; label: string; icon: string }[] = [
   { id: 'eraser', label: 'Silgi', icon: '⌫' },
 ];
 
-function isAppForeground(): boolean {
-  if (Platform.OS === 'web') {
-    return typeof document === 'undefined' || document.visibilityState === 'visible';
-  }
-  return AppState.currentState === 'active';
-}
-
 export default function DrawIntroScreen() {
   const { conversationId, partnerId, partner } = useLocalSearchParams<{
     conversationId?: string;
@@ -150,7 +143,6 @@ export default function DrawIntroScreen() {
   // Synchronize dual-arrival gate with PostgreSQL server clock
   const syncIntroClock = useCallback(async () => {
     if (!conversationId || !userId || introStartAnchoredRef.current) return;
-    if (!isAppForeground()) return;
 
     try {
       const res = await syncMatchIntro(conversationId);
@@ -278,7 +270,23 @@ export default function DrawIntroScreen() {
 
     updateFromClock();
     const ticker = setInterval(updateFromClock, 200);
-    return () => clearInterval(ticker);
+    const appSub = AppState.addEventListener('change', () => {
+      updateFromClock();
+    });
+    const onVisibility = () => {
+      updateFromClock();
+    };
+    if (Platform.OS === 'web' && typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+
+    return () => {
+      clearInterval(ticker);
+      appSub.remove();
+      if (Platform.OS === 'web' && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [localIntroStartMs]);
 
   // Auto-submit when shared 45s timer hits 0

@@ -1,12 +1,30 @@
 import {
+  addNotificationReceivedListener,
   addNotificationResponseReceivedListener,
   clearLastNotificationResponse,
   getLastNotificationResponse,
   type NotificationResponse,
 } from 'expo-notifications';
 import { router, usePathname } from 'expo-router';
-import { createContext, PropsWithChildren, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { AppState, Platform, Pressable, StyleSheet, Text, Vibration, View } from 'react-native';
+import {
+  createContext,
+  PropsWithChildren,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  AppState,
+  Platform,
+  Pressable,
+  StyleSheet,
+  Text,
+  Vibration,
+  View,
+} from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { AnonColors, AnonFont, AnonRadius, AnonSpacing } from '@/constants/anon-theme';
@@ -22,8 +40,10 @@ import {
   type NudgeEvent,
 } from '@/lib/friends';
 import {
+  getActiveChatConversationId,
   initializeNotifications,
   presentSocialNotificationImmediate,
+  subscribeToPushTokenChanges,
   syncPushTokenForUser,
   type SocialNotificationPayload,
 } from '@/lib/notifications';
@@ -45,6 +65,11 @@ type IncomingInviteBanner = {
   senderName: string;
 };
 
+type QuickToastBanner = {
+  text: string;
+  onPress?: () => void;
+};
+
 type PresenceContextValue = {
   getUserPresence: (targetUserId: string) => PresenceStatus;
   onlineCount: number;
@@ -52,7 +77,14 @@ type PresenceContextValue = {
 
 const PresenceContext = createContext<PresenceContextValue | undefined>(undefined);
 
-function isAppInBackground(): boolean {
+function isAppStrictlyBackground(): boolean {
+  if (Platform.OS === 'web') {
+    return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+  }
+  return AppState.currentState === 'background';
+}
+
+function isAppHiddenOrAway(): boolean {
   if (Platform.OS === 'web') {
     return typeof document !== 'undefined' && document.visibilityState === 'hidden';
   }
@@ -67,21 +99,39 @@ export function PresenceProvider({ children }: PropsWithChildren) {
   const insets = useSafeAreaInsets();
 
   const [presenceMap, setPresenceMap] = useState<Record<string, PresenceStatus>>({});
-  const [nudgeBanner, setNudgeBanner] = useState<string | null>(null);
+  const [toastBanner, setToastBanner] = useState<QuickToastBanner | null>(null);
   const [inviteBanner, setInviteBanner] = useState<IncomingInviteBanner | null>(null);
 
   const bannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const inviteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const seenEventIdsRef = useRef<Set<string>>(new Set());
+  const remotePushEventIdsRef = useRef<Set<string>>(new Set());
+  const remotePushVerifiedRef = useRef<boolean>(false);
   const friendNamesRef = useRef<Map<string, string>>(new Map());
   const showActiveStatusRef = useRef<boolean>(settings.showActiveStatus);
   const globalChannelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
   const pathnameRef = useRef<string>(pathname);
   const hasPushTokenRef = useRef<boolean>(false);
+  // Suppresses delayed local OS notifications during app resume transitions so opening
+  // the app never triggers stale buffered phone notifications from the top bar.
+  const resumeSuppressUntilRef = useRef<number>(0);
+  const prevAppStateRef = useRef<string | null | undefined>(AppState.currentState);
 
   useEffect(() => {
     pathnameRef.current = pathname;
   }, [pathname]);
+
+  useEffect(() => {
+    resumeSuppressUntilRef.current = Date.now() + 2500;
+    const sub = AppState.addEventListener('change', (nextState) => {
+      const prev = prevAppStateRef.current;
+      prevAppStateRef.current = nextState;
+      if (prev !== 'active' && nextState === 'active') {
+        resumeSuppressUntilRef.current = Date.now() + 2800;
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   useEffect(() => {
     showActiveStatusRef.current = settings.showActiveStatus;
@@ -90,12 +140,12 @@ export function PresenceProvider({ children }: PropsWithChildren) {
     if (!settings.showActiveStatus) {
       void ch.untrack();
     } else {
-      const hidden = isAppInBackground();
+      const hidden = isAppHiddenOrAway();
       void ch.track({ user_id: userId, state: hidden ? 'away' : 'active' }).catch(() => undefined);
     }
   }, [settings.showActiveStatus, userId]);
 
-  // Register device push token whenever authenticated user is ready & retry on resume
+  // Register device push token whenever authenticated user is ready & retry on resume / token change
   useEffect(() => {
     if (!userId) return;
     const syncToken = () => {
@@ -104,19 +154,44 @@ export function PresenceProvider({ children }: PropsWithChildren) {
       });
     };
     syncToken();
+    const unsubscribeToken = subscribeToPushTokenChanges(userId);
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active' && !hasPushTokenRef.current) {
         syncToken();
       }
     });
-    return () => sub.remove();
+    return () => {
+      unsubscribeToken();
+      sub.remove();
+    };
   }, [userId]);
 
-  // Request OS notification permission on launch & handle notification taps (including cold start)
+  // Track real incoming remote push deliveries to avoid duplicate local notifications,
+  // and handle notification taps (including cold start).
   useEffect(() => {
     void initializeNotifications();
 
     if (Platform.OS === 'web') return;
+
+    const receivedSub = addNotificationReceivedListener((notification) => {
+      const trigger = notification.request.trigger as { type?: string } | null;
+      const data = notification.request.content.data as Partial<SocialNotificationPayload> | undefined;
+      if (trigger?.type === 'push') {
+        remotePushVerifiedRef.current = true;
+        if (data?.type === 'nudge' && data.nudgeId) {
+          remotePushEventIdsRef.current.add(`nudge:${data.nudgeId}`);
+        } else if (data?.type === 'chat_invite' && data.inviteId) {
+          remotePushEventIdsRef.current.add(`invite:${data.inviteId}`);
+        } else if (data?.type === 'chat_message' && data.messageId) {
+          remotePushEventIdsRef.current.add(`msg:${data.messageId}`);
+        } else if (
+          (data?.type === 'friend_request' || data?.type === 'friend_accepted') &&
+          data.friendshipId
+        ) {
+          remotePushEventIdsRef.current.add(`friend:${data.friendshipId}:${data.type}`);
+        }
+      }
+    });
 
     const handleNotificationTap = (response: NotificationResponse | null) => {
       if (!response) return;
@@ -144,10 +219,17 @@ export function PresenceProvider({ children }: PropsWithChildren) {
             mode: 'direct',
           },
         });
-      } else if (rawData.type === 'nudge') {
+      } else if (
+        rawData.type === 'nudge' ||
+        rawData.type === 'friend_request' ||
+        rawData.type === 'friend_accepted'
+      ) {
         router.push('/friends');
       } else if (rawData.type === 'chat_message' && rawData.conversationId && rawData.senderId) {
-        if (pathnameRef.current !== '/chat') {
+        if (
+          pathnameRef.current !== '/chat' ||
+          getActiveChatConversationId() !== rawData.conversationId
+        ) {
           router.push({
             pathname: '/chat',
             params: {
@@ -171,10 +253,11 @@ export function PresenceProvider({ children }: PropsWithChildren) {
       setTimeout(() => handleNotificationTap(initialResponse), 0);
     }
 
-    const sub = addNotificationResponseReceivedListener(handleNotificationTap);
+    const tapSub = addNotificationResponseReceivedListener(handleNotificationTap);
 
     return () => {
-      sub.remove();
+      receivedSub.remove();
+      tapSub.remove();
     };
   }, []);
 
@@ -211,7 +294,7 @@ export function PresenceProvider({ children }: PropsWithChildren) {
       .on('presence', { event: 'leave' }, syncPresence)
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
-          trackState(isAppInBackground() ? 'away' : 'active');
+          trackState(isAppHiddenOrAway() ? 'away' : 'active');
         }
       });
 
@@ -245,6 +328,75 @@ export function PresenceProvider({ children }: PropsWithChildren) {
     };
   }, [userId]);
 
+  const showToast = useCallback((text: string, onPress?: () => void) => {
+    setToastBanner({ text, onPress });
+    if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = setTimeout(() => {
+      setToastBanner(null);
+    }, 5500);
+  }, []);
+
+  /**
+   * Emits a local OS notification ONLY when the app is genuinely in background
+   * (never during resume transitions or catch-up polls) and deduplicates against remote push.
+   */
+  const maybeEmitBackgroundNotification = useCallback(
+    (params: {
+      dedupeKey: string;
+      createdAtIso?: string;
+      fromCatchUp?: boolean;
+      title: string;
+      body: string;
+      data: SocialNotificationPayload;
+    }) => {
+      if (params.fromCatchUp) return;
+      if (!isAppStrictlyBackground()) return;
+      if (Date.now() < resumeSuppressUntilRef.current) return;
+
+      if (params.createdAtIso) {
+        const createdMs = new Date(params.createdAtIso).getTime();
+        // Clock-skew-tolerant freshness check (ignores stale buffered events >45s old)
+        if (!Number.isNaN(createdMs) && Date.now() - createdMs > 45_000) {
+          return;
+        }
+      }
+
+      if (remotePushEventIdsRef.current.has(params.dedupeKey)) {
+        return;
+      }
+
+      if (!hasPushTokenRef.current) {
+        presentSocialNotificationImmediate({
+          identifier: params.dedupeKey,
+          title: params.title,
+          body: params.body,
+          data: params.data,
+        });
+        return;
+      }
+
+      // If a push token exists on client but remote FCM delivery hasn't been confirmed yet
+      // (e.g. before FCM credentials are active), wait briefly and fall back to local notification.
+      if (!remotePushVerifiedRef.current) {
+        setTimeout(() => {
+          if (
+            isAppStrictlyBackground() &&
+            Date.now() >= resumeSuppressUntilRef.current &&
+            !remotePushEventIdsRef.current.has(params.dedupeKey)
+          ) {
+            presentSocialNotificationImmediate({
+              identifier: params.dedupeKey,
+              title: params.title,
+              body: params.body,
+              data: params.data,
+            });
+          }
+        }, 850);
+      }
+    },
+    [],
+  );
+
   useEffect(() => {
     if (!userId) return;
 
@@ -269,37 +421,43 @@ export function PresenceProvider({ children }: PropsWithChildren) {
 
       const cachedName = friendNamesRef.current.get(nudge.senderId) ?? 'Bir arkadaşın';
       const immediateText = `${cachedName} seni dürttü.`;
-      const createdAtMs = new Date(nudge.createdAt).getTime();
-      const isFreshEvent = Number.isNaN(createdAtMs) || Date.now() - createdAtMs < 8000;
 
-      // Only emit a local OS notification when backgrounded without remote FCM push AND fresh,
-      // preventing stale buffered events from popping up a delayed phone notification on app open.
-      if (isAppInBackground() && !hasPushTokenRef.current && isFreshEvent && !options?.fromCatchUp) {
-        presentSocialNotificationImmediate({
-          title: 'some1',
-          body: immediateText,
-          data: { type: 'nudge', senderId: nudge.senderId },
-        });
-      }
+      maybeEmitBackgroundNotification({
+        dedupeKey: key,
+        createdAtIso: nudge.createdAt,
+        fromCatchUp: options?.fromCatchUp,
+        title: 'some1 · Dürtme',
+        body: immediateText,
+        data: {
+          type: 'nudge',
+          nudgeId: nudge.id,
+          senderId: nudge.senderId,
+          senderName: cachedName,
+        },
+      });
 
       if (Platform.OS !== 'web') {
         Vibration.vibrate(140);
       }
 
-      setNudgeBanner(immediateText);
-      if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
-      bannerTimerRef.current = setTimeout(() => {
-        setNudgeBanner(null);
-      }, 5000);
+      showToast(immediateText, () => {
+        setToastBanner(null);
+        if (pathnameRef.current !== '/friends') {
+          router.push('/friends');
+        }
+      });
 
       void markNudgeRead(nudge.id).catch(() => undefined);
 
-      // Refine banner text asynchronously if friend wasn't cached yet
       if (!friendNamesRef.current.has(nudge.senderId)) {
         void resolveFriendDisplayName(userId, nudge.senderId)
           .then((resolvedName) => {
             friendNamesRef.current.set(nudge.senderId, resolvedName);
-            setNudgeBanner((prev) => (prev === immediateText ? `${resolvedName} seni dürttü.` : prev));
+            setToastBanner((prev) =>
+              prev && prev.text === immediateText
+                ? { ...prev, text: `${resolvedName} seni dürttü.` }
+                : prev,
+            );
           })
           .catch(() => undefined);
       }
@@ -311,23 +469,21 @@ export function PresenceProvider({ children }: PropsWithChildren) {
       seenEventIdsRef.current.add(key);
 
       const cachedName = friendNamesRef.current.get(invite.senderId) ?? 'Bir arkadaşın';
-      const createdAtMs = new Date(invite.createdAt).getTime();
-      const isFreshEvent = Number.isNaN(createdAtMs) || Date.now() - createdAtMs < 8000;
 
-      // Only emit local OS notification when backgrounded without remote FCM push AND fresh
-      if (isAppInBackground() && !hasPushTokenRef.current && isFreshEvent && !options?.fromCatchUp) {
-        presentSocialNotificationImmediate({
-          title: 'some1 · Sohbet İsteği',
-          body: `${cachedName} sohbet isteği gönderdi. Katılmak için dokun.`,
-          data: {
-            type: 'chat_invite',
-            inviteId: invite.id,
-            conversationId: invite.conversationId,
-            senderId: invite.senderId,
-            senderName: cachedName,
-          },
-        });
-      }
+      maybeEmitBackgroundNotification({
+        dedupeKey: key,
+        createdAtIso: invite.createdAt,
+        fromCatchUp: options?.fromCatchUp,
+        title: 'some1 · Sohbet İsteği',
+        body: `${cachedName} sohbet isteği gönderdi. Katılmak için dokun.`,
+        data: {
+          type: 'chat_invite',
+          inviteId: invite.id,
+          conversationId: invite.conversationId,
+          senderId: invite.senderId,
+          senderName: cachedName,
+        },
+      });
 
       if (Platform.OS !== 'web') {
         Vibration.vibrate(180);
@@ -375,6 +531,168 @@ export function PresenceProvider({ children }: PropsWithChildren) {
     const unsubscribeNudges = subscribeToIncomingNudges(userId, (nudge) => deliverNudge(nudge));
     const unsubscribeInvites = subscribeToIncomingChatInvites(userId, (invite) => deliverInvite(invite));
 
+    // Global Realtime incoming messages listener (notifies when user is outside that chat or backgrounded)
+    const messagesChannel = supabase
+      .channel(`global-messages:${userId}`)
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'messages' },
+        (payload) => {
+          const row = payload.new as {
+            id?: string;
+            conversation_id?: string;
+            sender_id?: string;
+            message_type?: 'text' | 'image' | 'voice';
+            content?: string;
+            media_path?: string | null;
+            created_at?: string;
+            deleted_at?: string | null;
+          };
+          if (!row?.id || !row.conversation_id || !row.sender_id) return;
+          if (row.sender_id === userId || row.deleted_at) return;
+          if (row.media_path && row.media_path.startsWith('drawing:')) return;
+
+          const key = `msg:${row.id}`;
+          if (seenEventIdsRef.current.has(key)) return;
+          seenEventIdsRef.current.add(key);
+
+          const isViewingThisChat =
+            !isAppStrictlyBackground() &&
+            pathnameRef.current === '/chat' &&
+            getActiveChatConversationId() === row.conversation_id;
+
+          if (isViewingThisChat) return;
+
+          const isDirectFriend = friendNamesRef.current.has(row.sender_id);
+          const senderName = friendNamesRef.current.get(row.sender_id) ?? 'some1';
+          const preview =
+            row.message_type === 'voice'
+              ? `${senderName} sesli mesaj gönderdi.`
+              : row.message_type === 'image'
+                ? `${senderName} bir fotoğraf gönderdi.`
+                : `${senderName}: ${(row.content ?? '').trim().slice(0, 68)}`;
+
+          maybeEmitBackgroundNotification({
+            dedupeKey: key,
+            createdAtIso: row.created_at,
+            title: 'some1',
+            body: preview,
+            data: {
+              type: 'chat_message',
+              messageId: row.id,
+              conversationId: row.conversation_id,
+              senderId: row.sender_id,
+              senderName,
+              mode: isDirectFriend ? 'direct' : 'random',
+            },
+          });
+
+          if (!isAppStrictlyBackground()) {
+            if (Platform.OS !== 'web') {
+              Vibration.vibrate(110);
+            }
+            const convId = row.conversation_id;
+            const partnerId = row.sender_id;
+            showToast(preview, () => {
+              setToastBanner(null);
+              router.push({
+                pathname: '/chat',
+                params: {
+                  conversationId: convId,
+                  partnerId,
+                  partner: senderName,
+                  ...(isDirectFriend ? { mode: 'direct' } : {}),
+                },
+              });
+            });
+          }
+        },
+      )
+      .subscribe();
+
+    // Global Realtime friendship notifications (incoming friend request / accepted friend request)
+    const friendshipsChannel = supabase
+      .channel(`global-friendships:${userId}`)
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'friendships', filter: `addressee_id=eq.${userId}` },
+        (payload) => {
+          const row = payload.new as {
+            id?: string;
+            requester_id?: string;
+            status?: string;
+            created_at?: string;
+          };
+          if (!row?.id || !row.requester_id || row.status !== 'pending') return;
+          const key = `friend:${row.id}:friend_request`;
+          if (seenEventIdsRef.current.has(key)) return;
+          seenEventIdsRef.current.add(key);
+
+          void resolveFriendDisplayName(userId, row.requester_id)
+            .then((senderName) => {
+              const body = `${senderName} seni arkadaş olarak eklemek istiyor.`;
+              maybeEmitBackgroundNotification({
+                dedupeKey: key,
+                createdAtIso: row.created_at,
+                title: 'some1 · Arkadaşlık İsteği',
+                body,
+                data: {
+                  type: 'friend_request',
+                  friendshipId: row.id,
+                  senderId: row.requester_id!,
+                  senderName,
+                },
+              });
+              if (!isAppStrictlyBackground() && pathnameRef.current !== '/chat') {
+                showToast(body);
+              }
+            })
+            .catch(() => undefined);
+        },
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'friendships', filter: `requester_id=eq.${userId}` },
+        (payload) => {
+          const row = payload.new as {
+            id?: string;
+            addressee_id?: string;
+            status?: string;
+            updated_at?: string;
+          };
+          if (!row?.id || !row.addressee_id || row.status !== 'accepted') return;
+          const key = `friend:${row.id}:friend_accepted`;
+          if (seenEventIdsRef.current.has(key)) return;
+          seenEventIdsRef.current.add(key);
+
+          warmFriendNamesCache();
+          void resolveFriendDisplayName(userId, row.addressee_id)
+            .then((senderName) => {
+              const body = `${senderName} arkadaşlık isteğini kabul etti.`;
+              maybeEmitBackgroundNotification({
+                dedupeKey: key,
+                createdAtIso: row.updated_at,
+                title: 'some1 · Yeni Arkadaş',
+                body,
+                data: {
+                  type: 'friend_accepted',
+                  friendshipId: row.id,
+                  senderId: row.addressee_id!,
+                  senderName,
+                },
+              });
+              if (!isAppStrictlyBackground() && pathnameRef.current !== '/chat') {
+                showToast(body, () => {
+                  setToastBanner(null);
+                  router.push('/friends');
+                });
+              }
+            })
+            .catch(() => undefined);
+        },
+      )
+      .subscribe();
+
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         warmFriendNamesCache();
@@ -390,8 +708,10 @@ export function PresenceProvider({ children }: PropsWithChildren) {
       appStateSub.remove();
       unsubscribeNudges();
       unsubscribeInvites();
+      void supabase.removeChannel(messagesChannel);
+      void supabase.removeChannel(friendshipsChannel);
     };
-  }, [userId]);
+  }, [maybeEmitBackgroundNotification, showToast, userId]);
 
   const handleJoinInvite = () => {
     if (!inviteBanner) return;
@@ -439,7 +759,7 @@ export function PresenceProvider({ children }: PropsWithChildren) {
   return (
     <PresenceContext.Provider value={value}>
       {children}
-      {(inviteBanner || nudgeBanner) && (
+      {(inviteBanner || toastBanner) && (
         <View
           pointerEvents="box-none"
           style={[styles.bannerWrap, { top: Math.max(insets.top + 8, 16) }]}
@@ -469,14 +789,22 @@ export function PresenceProvider({ children }: PropsWithChildren) {
               </Pressable>
             </View>
           )}
-          {nudgeBanner && (
+          {toastBanner && (
             <Pressable
               accessibilityRole="button"
-              onPress={() => setNudgeBanner(null)}
+              onPress={() => {
+                if (toastBanner.onPress) {
+                  toastBanner.onPress();
+                } else {
+                  setToastBanner(null);
+                }
+              }}
               style={styles.banner}
             >
               <Text style={styles.bannerGlyph}>✦</Text>
-              <Text style={styles.bannerText}>{nudgeBanner}</Text>
+              <Text numberOfLines={2} style={styles.bannerText}>
+                {toastBanner.text}
+              </Text>
             </Pressable>
           )}
         </View>
@@ -501,6 +829,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   banner: {
+    maxWidth: 440,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 9,
@@ -516,6 +845,7 @@ const styles = StyleSheet.create({
   },
   bannerGlyph: { color: AnonColors.taupeLight, fontSize: 13 },
   bannerText: {
+    flexShrink: 1,
     color: AnonColors.white,
     fontFamily: AnonFont.sans,
     fontSize: 13,

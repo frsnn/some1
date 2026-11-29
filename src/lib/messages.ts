@@ -3,6 +3,7 @@ import { File as ExpoFile } from 'expo-file-system';
 import { Platform } from 'react-native';
 
 import { supabase } from '@/lib/supabase';
+import { reportClientError } from '@/lib/telemetry';
 
 export const CHAT_MEDIA_BUCKET = 'chat-media';
 export const STORAGE_MEDIA_PREFIX = 'storage:';
@@ -101,10 +102,25 @@ async function readMediaToArrayBuffer(uri: string, base64?: string | null): Prom
   }
   if (Platform.OS === 'web') {
     const response = await fetch(uri);
+    if (!response.ok) {
+      throw new Error(`MEDIA_FETCH_FAILED_${response.status}`);
+    }
     return await response.arrayBuffer();
   }
-  const file = new ExpoFile(uri);
-  return await file.arrayBuffer();
+
+  const normalizedUri = uri.startsWith('/') ? `file://${uri}` : uri;
+  try {
+    const file = new ExpoFile(normalizedUri);
+    const buf = await file.arrayBuffer();
+    if (buf.byteLength > 0) {
+      return buf;
+    }
+  } catch {
+    // Fall back to fetch() for content:// or provider-backed URIs on Android
+  }
+
+  const fallbackResponse = await fetch(normalizedUri);
+  return await fallbackResponse.arrayBuffer();
 }
 
 function makeObjectId(ext: string): string {
@@ -126,7 +142,15 @@ export async function resolveChatMediaUrl(storagePath: string): Promise<string> 
     .createSignedUrl(storagePath, 3600);
 
   if (error || !data?.signedUrl) {
-    throw error ?? new Error('SIGNED_URL_UNAVAILABLE');
+    const err = error ?? new Error('SIGNED_URL_UNAVAILABLE');
+    reportClientError({
+      category: 'media',
+      operation: 'resolveChatMediaUrl',
+      error: err,
+      severity: 'warning',
+      metadata: { storagePath },
+    });
+    throw err;
   }
 
   signedUrlCache.set(storagePath, {
@@ -168,7 +192,15 @@ export async function sendTextMessage(
     .select(messageColumns)
     .single();
 
-  if (error) throw error;
+  if (error) {
+    reportClientError({
+      category: 'chat',
+      operation: 'sendTextMessage',
+      error,
+      metadata: { conversationId },
+    });
+    throw error;
+  }
   return toChatMessage(data as MessageRow);
 }
 
@@ -179,51 +211,70 @@ export async function uploadAndSendImageMessage(params: {
   mimeType?: string | null;
   base64?: string | null;
 }): Promise<ChatMessage> {
-  const rawMime = (params.mimeType ?? 'image/jpeg').toLowerCase();
-  const ext = rawMime.includes('png')
-    ? 'png'
-    : rawMime.includes('webp')
-      ? 'webp'
-      : rawMime.includes('gif')
-        ? 'gif'
-        : 'jpg';
-  const contentType =
-    ext === 'png'
-      ? 'image/png'
-      : ext === 'webp'
-        ? 'image/webp'
-        : ext === 'gif'
-          ? 'image/gif'
-          : 'image/jpeg';
+  try {
+    const rawMime = (params.mimeType ?? '').toLowerCase();
+    const lowerUri = params.uri.toLowerCase();
+    const ext =
+      rawMime.includes('png') || lowerUri.endsWith('.png')
+        ? 'png'
+        : rawMime.includes('webp') || lowerUri.endsWith('.webp')
+          ? 'webp'
+          : rawMime.includes('gif') || lowerUri.endsWith('.gif')
+            ? 'gif'
+            : rawMime.includes('heic') || lowerUri.endsWith('.heic')
+              ? 'heic'
+              : 'jpg';
+    const contentType =
+      ext === 'png'
+        ? 'image/png'
+        : ext === 'webp'
+          ? 'image/webp'
+          : ext === 'gif'
+            ? 'image/gif'
+            : ext === 'heic'
+              ? 'image/heic'
+              : 'image/jpeg';
 
-  const objectPath = `${params.conversationId}/${params.senderId}/${makeObjectId(ext)}`;
-  const buffer = await readMediaToArrayBuffer(params.uri, params.base64);
+    const objectPath = `${params.conversationId}/${params.senderId}/${makeObjectId(ext)}`;
+    const buffer = await readMediaToArrayBuffer(params.uri, params.base64);
+    if (buffer.byteLength === 0) {
+      throw new Error('EMPTY_IMAGE_BUFFER');
+    }
 
-  const { error: uploadError } = await supabase.storage
-    .from(CHAT_MEDIA_BUCKET)
-    .upload(objectPath, buffer, {
-      contentType,
-      upsert: false,
+    const { error: uploadError } = await supabase.storage
+      .from(CHAT_MEDIA_BUCKET)
+      .upload(objectPath, buffer, {
+        contentType,
+        upsert: false,
+      });
+
+    if (uploadError) throw uploadError;
+
+    localPreviewUriCache.set(objectPath, params.uri);
+
+    const { data, error } = await supabase
+      .from('messages')
+      .insert({
+        conversation_id: params.conversationId,
+        sender_id: params.senderId,
+        message_type: 'image',
+        content: 'Fotoğraf',
+        media_path: `${STORAGE_MEDIA_PREFIX}${objectPath}`,
+      })
+      .select(messageColumns)
+      .single();
+
+    if (error) throw error;
+    return toChatMessage(data as MessageRow);
+  } catch (error) {
+    reportClientError({
+      category: 'media',
+      operation: 'uploadAndSendImageMessage',
+      error,
+      metadata: { conversationId: params.conversationId, mimeType: params.mimeType ?? null },
     });
-
-  if (uploadError) throw uploadError;
-
-  localPreviewUriCache.set(objectPath, params.uri);
-
-  const { data, error } = await supabase
-    .from('messages')
-    .insert({
-      conversation_id: params.conversationId,
-      sender_id: params.senderId,
-      message_type: 'image',
-      content: 'Fotoğraf',
-      media_path: `${STORAGE_MEDIA_PREFIX}${objectPath}`,
-    })
-    .select(messageColumns)
-    .single();
-
-  if (error) throw error;
-  return toChatMessage(data as MessageRow);
+    throw error;
+  }
 }
 
 export async function uploadAndSendVoiceMessage(params: {
@@ -232,42 +283,71 @@ export async function uploadAndSendVoiceMessage(params: {
   uri: string;
   durationSeconds: number;
 }): Promise<ChatMessage> {
-  const isWeb = Platform.OS === 'web';
-  const lowerUri = params.uri.toLowerCase();
-  const ext = isWeb || lowerUri.endsWith('.webm') ? 'webm' : lowerUri.endsWith('.3gp') ? '3gp' : 'm4a';
-  const contentType =
-    ext === 'webm' ? 'audio/webm' : ext === '3gp' ? 'audio/3gpp' : 'audio/mp4';
+  try {
+    const isWeb = Platform.OS === 'web';
+    const lowerUri = params.uri.toLowerCase();
+    const ext =
+      isWeb || lowerUri.endsWith('.webm')
+        ? 'webm'
+        : lowerUri.endsWith('.ogg')
+          ? 'ogg'
+          : lowerUri.endsWith('.3gp')
+            ? '3gp'
+            : 'm4a';
+    const contentType =
+      ext === 'webm'
+        ? 'audio/webm'
+        : ext === 'ogg'
+          ? 'audio/ogg'
+          : ext === '3gp'
+            ? 'audio/3gpp'
+            : 'audio/mp4';
 
-  const objectPath = `${params.conversationId}/${params.senderId}/${makeObjectId(ext)}`;
-  const buffer = await readMediaToArrayBuffer(params.uri);
+    const objectPath = `${params.conversationId}/${params.senderId}/${makeObjectId(ext)}`;
+    const buffer = await readMediaToArrayBuffer(params.uri);
+    if (buffer.byteLength === 0) {
+      throw new Error('EMPTY_AUDIO_BUFFER');
+    }
 
-  const { error: uploadError } = await supabase.storage
-    .from(CHAT_MEDIA_BUCKET)
-    .upload(objectPath, buffer, {
-      contentType,
-      upsert: false,
+    const { error: uploadError } = await supabase.storage
+      .from(CHAT_MEDIA_BUCKET)
+      .upload(objectPath, buffer, {
+        contentType,
+        upsert: false,
+      });
+
+    if (uploadError) throw uploadError;
+
+    localPreviewUriCache.set(objectPath, params.uri);
+
+    const durationText = formatAudioDuration(Math.max(1, params.durationSeconds));
+
+    const { data, error } = await supabase
+      .from('messages')
+      .insert({
+        conversation_id: params.conversationId,
+        sender_id: params.senderId,
+        message_type: 'voice',
+        content: durationText,
+        media_path: `${STORAGE_MEDIA_PREFIX}${objectPath}`,
+      })
+      .select(messageColumns)
+      .single();
+
+    if (error) throw error;
+    return toChatMessage(data as MessageRow);
+  } catch (error) {
+    reportClientError({
+      category: 'media',
+      operation: 'uploadAndSendVoiceMessage',
+      error,
+      metadata: {
+        conversationId: params.conversationId,
+        durationSeconds: params.durationSeconds,
+      },
     });
-
-  if (uploadError) throw uploadError;
-
-  localPreviewUriCache.set(objectPath, params.uri);
-
-  const durationText = formatAudioDuration(Math.max(1, params.durationSeconds));
-
-  const { data, error } = await supabase
-    .from('messages')
-    .insert({
-      conversation_id: params.conversationId,
-      sender_id: params.senderId,
-      message_type: 'voice',
-      content: durationText,
-      media_path: `${STORAGE_MEDIA_PREFIX}${objectPath}`,
-    })
-    .select(messageColumns)
-    .single();
-
-  if (error) throw error;
-  return toChatMessage(data as MessageRow);
+    throw error;
+  }
 }
 
 export function subscribeToConversationMessages(
